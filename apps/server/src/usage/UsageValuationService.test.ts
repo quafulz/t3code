@@ -13,6 +13,7 @@ import type { UsageRecord } from "@t3tools/provider-core/server/usage";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -65,6 +66,7 @@ function makeFakeProviderRegistryLayer(options: {
   /** What `getProviders` reports once a limits refresh lands, as a real probe would. */
   readonly providersAfterRefresh?: ReadonlyArray<ServerProvider>;
   readonly onRefreshLimits?: (instanceId?: ProviderInstanceId) => void;
+  readonly streamChanges?: Stream.Stream<ReadonlyArray<ServerProvider>>;
 }) {
   let current = options.providers;
   return Layer.succeed(
@@ -89,7 +91,7 @@ function makeFakeProviderRegistryLayer(options: {
       refreshModelCatalog: Effect.void,
       getProviderMaintenanceCapabilitiesForInstance: () => Effect.die("unused"),
       setProviderMaintenanceActionState: () => Effect.succeed(options.providers),
-      streamChanges: Stream.empty,
+      streamChanges: options.streamChanges ?? Stream.empty,
     }),
   );
 }
@@ -445,10 +447,12 @@ describe("UsageValuationService", () => {
           expect(droid.realtimeSummary.subscriptionApiCostUsd).toBeCloseTo(6.0, 6);
           expect(droid.realtimeSummary.models).toHaveLength(2);
           expect(droid.realtimeSummary.unpricedTokens).toBe(2_500_000);
-          // Standard 5h: $6 / 50% = $12; Weekly: $6 / 25% = $24; Monthly: $6 / 60% = $10
+          // Standard 5h: $6 / 50% = $12; Weekly: $6 / 25% = $24; Monthly: truncated single-point ($6 / 60% = $10 < $24) -> extrapolated from weekly (2x = $48)
           expect(droid.windows[0]!.fullWindowValueUsd).toBeCloseTo(12.0, 6);
           expect(droid.windows[1]!.fullWindowValueUsd).toBeCloseTo(24.0, 6);
-          expect(droid.windows[2]!.fullWindowValueUsd).toBeCloseTo(10.0, 6);
+          expect(droid.windows[2]!.basis).toBe("extrapolated_from_weekly");
+          expect(droid.windows[2]!.fullWindowValueUsd).toBeCloseTo(48.0, 6);
+          expect(droid.windows[2]!.apiMultiplier).toBeCloseTo(0.48, 6);
           expect(droid.secondaryPools[0]?.poolName).toBe("Droid Core");
         }).pipe(Effect.provide(envLayer));
       }).pipe(Effect.provide(NodeServices.layer)),
@@ -537,6 +541,86 @@ describe("UsageValuationService", () => {
           const droid = report.agents.find((agent) => agent.driver === "droid")!;
           expect(droid.limitsUnavailableReason).toBeNull();
           expect(droid.windows.map((window) => window.usedPercent)).toEqual([50, null, 25]);
+        }).pipe(Effect.provide(envLayer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "automatically records snapshots when providerRegistry.streamChanges publishes updated usage limits",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const fs = yield* FileSystem.FileSystem;
+        const tmpDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-valuation-stream-" });
+        const streamDone = yield* Deferred.make<void>();
+
+        const firstUpdate = makeProvider({
+          instanceId: "droid",
+          driver: "droid",
+          displayName: "Factory Droid",
+          usageLimits: {
+            checkedAt: iso(NOW_MS - 3600_000),
+            windows: [
+              {
+                id: DROID_LIMIT_WINDOW_IDS.standardMonthly,
+                kind: "monthly",
+                label: "Standard · Monthly",
+                windowDurationMins: 43_200,
+                usedPercent: 72,
+                resetsAt: iso(NOW_MS + 10 * 24 * 3600_000),
+              },
+            ],
+          },
+        });
+        const secondUpdate = makeProvider({
+          instanceId: "droid",
+          driver: "droid",
+          displayName: "Factory Droid",
+          usageLimits: {
+            checkedAt: iso(NOW_MS),
+            windows: [
+              {
+                id: DROID_LIMIT_WINDOW_IDS.standardMonthly,
+                kind: "monthly",
+                label: "Standard · Monthly",
+                windowDurationMins: 43_200,
+                usedPercent: 78,
+                resetsAt: iso(NOW_MS + 10 * 24 * 3600_000),
+              },
+            ],
+          },
+        });
+
+        const envLayer = UsageValuationService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              SqlitePersistence.layerMemory,
+              ServerConfig.layerTest(tmpDir, { prefix: "t3-val-stream-" }),
+              ServerSettings.layerTest(DEFAULT_SERVER_SETTINGS),
+              makeFakeProviderRegistryLayer({
+                providers: [],
+                streamChanges: Stream.fromIterable([[firstUpdate], [secondUpdate]]).pipe(
+                  Stream.ensuring(Deferred.succeed(streamDone, undefined).pipe(Effect.ignore)),
+                ),
+              }),
+              makeFakeUsageServiceLayer([]),
+              Layer.succeed(HostProcess.HomeDirectory, tmpDir),
+              Layer.succeed(HostProcess.Environment, {}),
+            ),
+          ),
+          Layer.provide(NodeServices.layer),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* UsageValuationService.UsageValuationService;
+          yield* Deferred.await(streamDone);
+
+          const history = yield* service.listWindowSnapshots({
+            instanceId: ProviderInstanceId.make("droid"),
+            windowId: DROID_LIMIT_WINDOW_IDS.standardMonthly,
+            sinceIso: iso(NOW_MS - 7200_000),
+          });
+          expect(history.map((row) => row.usedPercent)).toEqual([72, 78]);
         }).pipe(Effect.provide(envLayer));
       }).pipe(Effect.provide(NodeServices.layer)),
   );

@@ -290,6 +290,139 @@ describe("usageValuationMath", () => {
     ).toBe(true);
     expect(monthly.windowModels.some((m) => m.isByok)).toBe(false);
     expect(monthly.windowApiSpendUsd).toBeCloseTo(22.5, 8);
+
+    // Without snapshots, truncated logs must report insufficient_data rather than dividing partial spend by full usedPercent.
+    const withoutSnapshots = computeAgentUsageValuation({
+      instanceId: ProviderInstanceId.make("droid"),
+      driver: ProviderDriverKind.make("droid"),
+      provider: "droid",
+      displayName: "Factory Droid",
+      planHint: "pro_plus",
+      customPlans: {},
+      records,
+      limits,
+      snapshotsByWindowId: new Map(),
+      nowMs: NOW_MS,
+    });
+    const monthlyNoSnap = withoutSnapshots.windows.find((w) => w.kind === "monthly")!;
+    expect(monthlyNoSnap.basis).toBe("insufficient_data");
+    expect(monthlyNoSnap.fullWindowValueUsd).toBeNull();
+    expect(monthlyNoSnap.apiMultiplier).toBeNull();
+  });
+
+  it("extrapolates monthly from weekly (2x for Droid, 30/7 for others) when monthly logs are incomplete or contradicted", () => {
+    const weeklyResetsAt = NOW_MS + 3 * DAY;
+    const monthlyResetsAt = NOW_MS + 2 * DAY;
+
+    const records: DetailedUsageRecord[] = [
+      // Weekly spend: $108.80 at 43% used => full weekly = ~$253.02
+      makeRecord({ timestampMs: NOW_MS - 2 * DAY, apiCostUsd: 108.8 }),
+      // Earlier 30d spend only $25.75 (missing earlier weeks), plus a seed record at window start.
+      makeRecord({ timestampMs: NOW_MS - 15 * DAY, apiCostUsd: 25.0 }),
+      makeRecord({ timestampMs: monthlyResetsAt - MONTHLY_WINDOW_MINS * MIN, apiCostUsd: 0.75 }),
+    ];
+
+    const limits: ServerProviderUsageLimits = {
+      checkedAt: iso(NOW_MS),
+      windows: [
+        {
+          id: "standard-weekly",
+          kind: "weekly",
+          label: "Standard · Weekly",
+          windowDurationMins: WEEKLY_WINDOW_MINS,
+          usedPercent: 43,
+          resetsAt: iso(weeklyResetsAt),
+        },
+        {
+          id: "standard-monthly",
+          kind: "monthly",
+          label: "Standard · Monthly",
+          windowDurationMins: MONTHLY_WINDOW_MINS,
+          usedPercent: 91,
+          resetsAt: iso(monthlyResetsAt),
+        },
+      ],
+    };
+
+    const droidResult = computeAgentUsageValuation({
+      instanceId: ProviderInstanceId.make("droid"),
+      driver: ProviderDriverKind.make("droid"),
+      provider: "droid",
+      displayName: "Factory Droid",
+      planHint: "pro_plus",
+      customPlans: {},
+      records,
+      limits,
+      snapshotsByWindowId: new Map(),
+      nowMs: NOW_MS,
+    });
+
+    const weekly = droidResult.windows.find((w) => w.kind === "weekly")!;
+    const monthly = droidResult.windows.find((w) => w.kind === "monthly")!;
+    const expectedWeeklyFull = 108.8 / 0.43;
+    expect(weekly.basis).toBe("window_full");
+    expect(weekly.fullWindowValueUsd).toBeCloseTo(expectedWeeklyFull, 6);
+
+    // $134.55 / 0.91 = $147.86 < $253.02 => extrapolated from weekly (2x for Droid = ~$506.05 / 5.06x).
+    expect(monthly.basis).toBe("extrapolated_from_weekly");
+    expect(monthly.fullWindowValueUsd).toBeCloseTo(expectedWeeklyFull * 2, 6);
+    expect(monthly.apiMultiplier).toBeCloseTo((expectedWeeklyFull * 2) / 100, 6);
+
+    // Non-Droid drivers with incomplete monthly logs extrapolate using 30/7.
+    const claudeResult = computeAgentUsageValuation({
+      instanceId: ProviderInstanceId.make("claude"),
+      driver: ProviderDriverKind.make("claudeAgent"),
+      provider: "claude",
+      displayName: "Claude Code",
+      planHint: "max",
+      customPlans: { claude: { monthlyPriceUsd: 100 } },
+      records,
+      limits,
+      snapshotsByWindowId: new Map(),
+      nowMs: NOW_MS,
+    });
+    const claudeMonthly = claudeResult.windows.find((w) => w.kind === "monthly")!;
+    expect(claudeMonthly.basis).toBe("extrapolated_from_weekly");
+    expect(claudeMonthly.fullWindowValueUsd).toBeCloseTo(expectedWeeklyFull * (30 / 7), 6);
+
+    // When weekly itself has < 5% used (unreliable), monthly must NOT extrapolate from noisy weekly.
+    const noisyWeeklyResult = computeAgentUsageValuation({
+      instanceId: ProviderInstanceId.make("droid"),
+      driver: ProviderDriverKind.make("droid"),
+      provider: "droid",
+      displayName: "Factory Droid",
+      planHint: "pro_plus",
+      customPlans: {},
+      records,
+      limits: {
+        checkedAt: iso(NOW_MS),
+        windows: [{ ...limits.windows[0]!, usedPercent: 2 }, limits.windows[1]!],
+      },
+      snapshotsByWindowId: new Map(),
+      nowMs: NOW_MS,
+    });
+    const noisyMonthly = noisyWeeklyResult.windows.find((w) => w.kind === "monthly")!;
+    expect(noisyMonthly.basis).toBe("window_full");
+
+    // When monthly logs ALSO have a >24h start gap and weekly < 5%, monthly falls back to insufficient_data.
+    const truncatedNoisyResult = computeAgentUsageValuation({
+      instanceId: ProviderInstanceId.make("droid"),
+      driver: ProviderDriverKind.make("droid"),
+      provider: "droid",
+      displayName: "Factory Droid",
+      planHint: "pro_plus",
+      customPlans: {},
+      records: records.slice(0, 2),
+      limits: {
+        checkedAt: iso(NOW_MS),
+        windows: [{ ...limits.windows[0]!, usedPercent: 2 }, limits.windows[1]!],
+      },
+      snapshotsByWindowId: new Map(),
+      nowMs: NOW_MS,
+    });
+    const truncatedNoisyMonthly = truncatedNoisyResult.windows.find((w) => w.kind === "monthly")!;
+    expect(truncatedNoisyMonthly.basis).toBe("insufficient_data");
+    expect(truncatedNoisyMonthly.fullWindowValueUsd).toBeNull();
   });
 
   it("handles negative cases: 0% used, $0 spend, reset-crossed snapshots, and BYOK-only spend", () => {

@@ -24,7 +24,9 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../config.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -222,6 +224,7 @@ const make = Effect.gen(function* () {
     Context.add(Path.Path, path),
     Context.add(HostProcess.HomeDirectory, homeDirectory),
   );
+  const snapshotLock = Semaphore.makeUnsafe(1);
 
   const recordSnapshot = Effect.fn("UsageValuationService.recordSnapshot")(function* (input: {
     readonly instanceId: ProviderInstanceId;
@@ -236,59 +239,82 @@ const make = Effect.gen(function* () {
       return 0;
     }
 
-    let inserted = 0;
-    for (const window of input.limits.windows) {
-      const latestRows = yield* sql<{
-        readonly used_percent: number;
-        readonly resets_at: string | null;
-      }>`
-        SELECT used_percent, resets_at
-        FROM usage_limit_snapshots
-        WHERE instance_id = ${input.instanceId}
-          AND window_id = ${window.id}
-        ORDER BY checked_at DESC, id DESC
-        LIMIT 1
-      `.pipe(Effect.catchCause(toUsageReadError("Failed to query usage limit snapshots.")));
+    return yield* snapshotLock.withPermits(1)(
+      Effect.gen(function* () {
+        let inserted = 0;
+        for (const window of input.limits.windows) {
+          const latestRows = yield* sql<{
+            readonly used_percent: number;
+            readonly resets_at: string | null;
+          }>`
+            SELECT used_percent, resets_at
+            FROM usage_limit_snapshots
+            WHERE instance_id = ${input.instanceId}
+              AND window_id = ${window.id}
+            ORDER BY checked_at DESC, id DESC
+            LIMIT 1
+          `.pipe(Effect.catchCause(toUsageReadError("Failed to query usage limit snapshots.")));
 
-      const latest = latestRows[0];
-      const nextResetsAt = window.resetsAt ?? null;
-      if (
-        latest !== undefined &&
-        Math.abs(latest.used_percent - window.usedPercent) < PERCENT_EPSILON &&
-        isSameResetTimestamp(latest.resets_at ?? null, nextResetsAt)
-      ) {
-        continue;
-      }
+          const latest = latestRows[0];
+          const nextResetsAt = window.resetsAt ?? null;
+          if (
+            latest !== undefined &&
+            Math.abs(latest.used_percent - window.usedPercent) < PERCENT_EPSILON &&
+            isSameResetTimestamp(latest.resets_at ?? null, nextResetsAt)
+          ) {
+            continue;
+          }
 
-      yield* sql`
-        INSERT INTO usage_limit_snapshots (
-          instance_id,
-          driver,
-          window_id,
-          window_kind,
-          window_label,
-          used_percent,
-          resets_at,
-          window_duration_mins,
-          checked_at
-        )
-        VALUES (
-          ${input.instanceId},
-          ${input.driver},
-          ${window.id},
-          ${window.kind},
-          ${window.label},
-          ${window.usedPercent},
-          ${nextResetsAt},
-          ${window.windowDurationMins ?? null},
-          ${input.limits.checkedAt}
-        )
-      `.pipe(Effect.catchCause(toUsageReadError("Failed to persist usage limit snapshot.")));
-      inserted += 1;
-    }
+          yield* sql`
+            INSERT INTO usage_limit_snapshots (
+              instance_id,
+              driver,
+              window_id,
+              window_kind,
+              window_label,
+              used_percent,
+              resets_at,
+              window_duration_mins,
+              checked_at
+            )
+            VALUES (
+              ${input.instanceId},
+              ${input.driver},
+              ${window.id},
+              ${window.kind},
+              ${window.label},
+              ${window.usedPercent},
+              ${nextResetsAt},
+              ${window.windowDurationMins ?? null},
+              ${input.limits.checkedAt}
+            )
+          `.pipe(Effect.catchCause(toUsageReadError("Failed to persist usage limit snapshot.")));
+          inserted += 1;
+        }
 
-    return inserted;
+        return inserted;
+      }),
+    );
   });
+
+  // Persist limit snapshots whenever background probes refresh provider usage limits so
+  // snapshot-delta valuation has multi-point history even before the user opens the Usage page.
+  yield* Stream.runForEach(providerRegistry.streamChanges, (providers) =>
+    Effect.forEach(
+      providers,
+      (provider) =>
+        provider.enabled &&
+        driverToUsageProvider(provider.driver) !== null &&
+        provider.usageLimits !== undefined
+          ? recordSnapshot({
+              instanceId: provider.instanceId,
+              driver: provider.driver,
+              limits: provider.usageLimits,
+            }).pipe(Effect.ignoreCause({ log: true }))
+          : Effect.void,
+      { concurrency: 1, discard: true },
+    ),
+  ).pipe(Effect.ignoreCause({ log: true }), Effect.forkScoped);
 
   const listWindowSnapshots = Effect.fn("UsageValuationService.listWindowSnapshots")(
     function* (input: {

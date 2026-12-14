@@ -465,7 +465,16 @@ function summarizeWindowRecords(records: ReadonlyArray<DetailedUsageRecord>) {
   };
 }
 
+const MIN_RELIABLE_WEEKLY_PERCENT_FOR_MONTHLY_CHECK = 5;
+const MONTHLY_LOG_GAP_GRACE_MS = 24 * 60 * MS_PER_MINUTE;
+const DROID_MONTHLY_TO_WEEKLY_QUOTA_RATIO = 2;
+
+function monthlyFromWeeklyRatio(driver: ProviderDriverKind): number {
+  return driver === "droid" ? DROID_MONTHLY_TO_WEEKLY_QUOTA_RATIO : 30 / 7;
+}
+
 function buildNativeWindow(input: {
+  readonly driver: ProviderDriverKind;
   readonly kind: UsageValuationWindowKind;
   readonly window: ServerProviderUsageWindow;
   readonly subscriptionRecords: ReadonlyArray<DetailedUsageRecord>;
@@ -474,6 +483,7 @@ function buildNativeWindow(input: {
   readonly subscriptionMonthlyUsd: number;
   readonly nowMs: number;
   readonly earliestLogMs: number | null;
+  readonly weeklyWindow?: UsageValuationWindow | undefined;
 }): UsageValuationWindow {
   const durationMins =
     input.window.windowDurationMins !== undefined && input.window.windowDurationMins > 0
@@ -508,17 +518,71 @@ function buildNativeWindow(input: {
     subscriptionRecords: input.subscriptionRecords,
   });
 
+  const naiveFullValueUsd =
+    usedPercent > 0 && windowApiSpendUsd > 0 ? windowApiSpendUsd / (usedPercent / 100) : null;
+  const deltaFullValueUsd =
+    snapshotDelta !== null
+      ? snapshotDelta.deltaApiUsd / (snapshotDelta.deltaUsedPercent / 100)
+      : null;
+
+  const reliableWeeklyFloor =
+    input.kind === "monthly" &&
+    input.weeklyWindow !== undefined &&
+    (input.weeklyWindow.basis === "window_full" || input.weeklyWindow.basis === "snapshot_delta") &&
+    input.weeklyWindow.fullWindowValueUsd !== null &&
+    input.weeklyWindow.usedPercent !== null &&
+    input.weeklyWindow.usedPercent >= MIN_RELIABLE_WEEKLY_PERCENT_FOR_MONTHLY_CHECK
+      ? input.weeklyWindow.fullWindowValueUsd
+      : null;
+
+  const monthlyBelowWeeklyFloor =
+    reliableWeeklyFloor !== null &&
+    naiveFullValueUsd !== null &&
+    naiveFullValueUsd < reliableWeeklyFloor;
+  const monthlyLogGapExceeded =
+    input.kind === "monthly" &&
+    input.earliestLogMs !== null &&
+    input.earliestLogMs > windowStartMs + MONTHLY_LOG_GAP_GRACE_MS;
+
   let basis: UsageValuationBasis = "insufficient_data";
   let fullWindowValueUsd: number | null = null;
   let note: string | null = null;
 
-  if (logTruncated && snapshotDelta !== null) {
+  if (
+    logTruncated &&
+    deltaFullValueUsd !== null &&
+    (reliableWeeklyFloor === null || deltaFullValueUsd >= reliableWeeklyFloor)
+  ) {
     basis = "snapshot_delta";
-    fullWindowValueUsd = snapshotDelta.deltaApiUsd / (snapshotDelta.deltaUsedPercent / 100);
+    fullWindowValueUsd = deltaFullValueUsd;
     note = "日志覆盖起点晚于窗口起点，已按同窗口快照增量对齐折算；按订阅月费时间分摊的倍率为估算值";
-  } else if (usedPercent > 0 && windowApiSpendUsd > 0) {
+  } else if (usedPercent > 0 && (monthlyBelowWeeklyFloor || monthlyLogGapExceeded)) {
+    if (
+      deltaFullValueUsd !== null &&
+      (reliableWeeklyFloor === null || deltaFullValueUsd >= reliableWeeklyFloor)
+    ) {
+      basis = "snapshot_delta";
+      fullWindowValueUsd = deltaFullValueUsd;
+      note =
+        "月窗口早期日志覆盖不完整，已按同窗口快照增量对齐折算；按订阅月费时间分摊的倍率为估算值";
+    } else if (reliableWeeklyFloor !== null) {
+      const factor = monthlyFromWeeklyRatio(input.driver);
+      basis = "extrapolated_from_weekly";
+      fullWindowValueUsd = reliableWeeklyFloor * factor;
+      note =
+        input.driver === "droid"
+          ? "月窗口本机日志覆盖不全或低于周窗口估值，暂按 7 天周满额价值 × 2（Droid 月额度约等于 2 倍周额度）估算，等待快照增量对齐"
+          : "月窗口本机日志覆盖不全或低于周窗口估值，暂按 7 天周满额价值 × (30/7) 估算，等待快照增量对齐";
+    } else {
+      basis = "insufficient_data";
+      fullWindowValueUsd = null;
+      note = monthlyBelowWeeklyFloor
+        ? "月窗口本地可归因消耗低于 7 天窗口估值（可能存在跨设备使用或早期日志缺失），暂等待快照增量对齐"
+        : "月窗口本地日志覆盖起点晚于窗口起点，暂等待两次限额快照增量对齐后再折算满额价值";
+    }
+  } else if (naiveFullValueUsd !== null) {
     basis = "window_full";
-    fullWindowValueUsd = windowApiSpendUsd / (usedPercent / 100);
+    fullWindowValueUsd = naiveFullValueUsd;
     note = logTruncated
       ? "日志覆盖起点晚于窗口起点，窗口内统计属于保守下界估值；按订阅月费时间分摊的倍率为估算值"
       : "按窗口内非 BYOK API 金额除以已用比例折算；按订阅月费时间分摊的倍率为估算值";
@@ -564,6 +628,7 @@ function buildNativeWindow(input: {
 }
 
 function buildFallbackWindow(input: {
+  readonly driver: ProviderDriverKind;
   readonly kind: UsageValuationWindowKind;
   readonly subscriptionRecords: ReadonlyArray<DetailedUsageRecord>;
   readonly subscriptionMonthlyUsd: number;
@@ -585,7 +650,8 @@ function buildFallbackWindow(input: {
     input.weeklyWindow?.fullWindowValueUsd !== null &&
     input.weeklyWindow?.fullWindowValueUsd !== undefined
   ) {
-    const fullWindowValueUsd = input.weeklyWindow.fullWindowValueUsd * (30 / 7);
+    const factor = monthlyFromWeeklyRatio(input.driver);
+    const fullWindowValueUsd = input.weeklyWindow.fullWindowValueUsd * factor;
     const apiMultiplier =
       proratedSubscriptionUsd > 0 ? fullWindowValueUsd / proratedSubscriptionUsd : null;
     return {
@@ -606,7 +672,10 @@ function buildFallbackWindow(input: {
       apiMultiplier:
         apiMultiplier !== null && Number.isFinite(apiMultiplier) ? apiMultiplier : null,
       basis: "extrapolated_from_weekly",
-      note: "无独立月额度窗口，按 7 天周满额价值 × (30/7) 估算；按订阅月费时间分摊的倍率为估算值",
+      note:
+        input.driver === "droid"
+          ? "无独立月额度窗口，按 7 天周满额价值 × 2 估算；按订阅月费时间分摊的倍率为估算值"
+          : "无独立月额度窗口，按 7 天周满额价值 × (30/7) 估算；按订阅月费时间分摊的倍率为估算值",
       snapshotDeltaUsedPercent: null,
       snapshotDeltaApiUsd: null,
     };
@@ -671,7 +740,7 @@ export function computeAgentUsageValuation(
   const subscriptionRecords = input.records.filter((record) => !record.isByok);
   let earliestLogMs: number | null = input.earliestLogTimestampMs ?? null;
   if (earliestLogMs === null) {
-    for (const record of input.records) {
+    for (const record of subscriptionRecords) {
       if (earliestLogMs === null || record.timestampMs < earliestLogMs) {
         earliestLogMs = record.timestampMs;
       }
@@ -688,6 +757,7 @@ export function computeAgentUsageValuation(
   const sessionWindow =
     sessionNative !== undefined
       ? buildNativeWindow({
+          driver: input.driver,
           kind: "session",
           window: sessionNative,
           subscriptionRecords,
@@ -698,6 +768,7 @@ export function computeAgentUsageValuation(
           earliestLogMs,
         })
       : buildFallbackWindow({
+          driver: input.driver,
           kind: "session",
           subscriptionRecords,
           subscriptionMonthlyUsd: plan.monthlyPriceUsd,
@@ -708,6 +779,7 @@ export function computeAgentUsageValuation(
   const weeklyWindow =
     weeklyNative !== undefined
       ? buildNativeWindow({
+          driver: input.driver,
           kind: "weekly",
           window: weeklyNative,
           subscriptionRecords,
@@ -718,6 +790,7 @@ export function computeAgentUsageValuation(
           earliestLogMs,
         })
       : buildFallbackWindow({
+          driver: input.driver,
           kind: "weekly",
           subscriptionRecords,
           subscriptionMonthlyUsd: plan.monthlyPriceUsd,
@@ -728,6 +801,7 @@ export function computeAgentUsageValuation(
   const monthlyWindow =
     monthlyNative !== undefined
       ? buildNativeWindow({
+          driver: input.driver,
           kind: "monthly",
           window: monthlyNative,
           subscriptionRecords,
@@ -736,8 +810,10 @@ export function computeAgentUsageValuation(
           subscriptionMonthlyUsd: plan.monthlyPriceUsd,
           nowMs: input.nowMs,
           earliestLogMs,
+          weeklyWindow,
         })
       : buildFallbackWindow({
+          driver: input.driver,
           kind: "monthly",
           subscriptionRecords,
           subscriptionMonthlyUsd: plan.monthlyPriceUsd,
