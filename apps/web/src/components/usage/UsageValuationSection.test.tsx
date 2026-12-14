@@ -32,7 +32,7 @@ function makeAgent(overrides: {
     provider: overrides.provider,
     displayName: overrides.displayName,
     planLabel: "Pro+",
-    subscriptionMonthlyUsd: 40,
+    subscriptionMonthlyUsd: 100,
     subscriptionPriceSource: "inferred",
     limitsCheckedAt: IsoDateTime.make("2026-04-20T12:00:00.000Z"),
     limitsUnavailableReason: null,

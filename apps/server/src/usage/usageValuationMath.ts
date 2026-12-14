@@ -211,8 +211,8 @@ export function resolveSubscriptionPlan(input: {
       normalizedHint.includes("pro plus")
     ) {
       return {
-        monthlyPriceUsd: 40,
-        planLabel: formatDroidTierLabel(normalizedHint),
+        monthlyPriceUsd: 100,
+        planLabel: formatDroidTierLabel("pro_plus"),
         source: "inferred",
       };
     }

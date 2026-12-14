@@ -158,7 +158,7 @@ describe("usageValuationMath", () => {
       nowMs: NOW_MS,
     });
 
-    expect(result.subscriptionMonthlyUsd).toBe(40);
+    expect(result.subscriptionMonthlyUsd).toBe(100);
     expect(result.subscriptionPriceSource).toBe("inferred");
     expect(result.planLabel).toBe("Pro+");
 
@@ -168,27 +168,27 @@ describe("usageValuationMath", () => {
     expect(session!.windowTokens.reasoningTokens).toBe(15);
     expect(sumUsageTokenTotals(session!.windowTokens)).toBe(390);
 
-    // 5h: spend = $5, used = 25% => full = $20; prorated = 40 * (300/43200) = 40 * 5 / 720
+    // 5h: spend = $5, used = 25% => full = $20; prorated = 100 * (300/43200) = 100 * 5 / 720
     expect(session!.basis).toBe("window_full");
     expect(session!.windowApiSpendUsd).toBeCloseTo(5.0, 8);
     expect(session!.fullWindowValueUsd).toBeCloseTo(20.0, 8);
-    expect(session!.proratedSubscriptionUsd).toBeCloseTo((40 * 5) / 720, 8);
-    expect(session!.apiMultiplier).toBeCloseTo(20.0 / ((40 * 5) / 720), 8);
+    expect(session!.proratedSubscriptionUsd).toBeCloseTo((100 * 5) / 720, 8);
+    expect(session!.apiMultiplier).toBeCloseTo(20.0 / ((100 * 5) / 720), 8);
     expect(session!.remainingPercent).toBe(75);
 
-    // Weekly: spend = $20, used = 40% => full = $50; prorated = 40 * 7 / 30
+    // Weekly: spend = $20, used = 40% => full = $50; prorated = 100 * 7 / 30
     expect(weekly!.basis).toBe("window_full");
     expect(weekly!.windowApiSpendUsd).toBeCloseTo(20.0, 8);
     expect(weekly!.fullWindowValueUsd).toBeCloseTo(50.0, 8);
-    expect(weekly!.proratedSubscriptionUsd).toBeCloseTo((40 * 7) / 30, 8);
-    expect(weekly!.apiMultiplier).toBeCloseTo(50.0 / ((40 * 7) / 30), 8);
+    expect(weekly!.proratedSubscriptionUsd).toBeCloseTo((100 * 7) / 30, 8);
+    expect(weekly!.apiMultiplier).toBeCloseTo(50.0 / ((100 * 7) / 30), 8);
 
-    // Monthly: spend = $88, used = 80% => full = $110; prorated = 40
+    // Monthly: spend = $88, used = 80% => full = $110; prorated = 100
     expect(monthly!.basis).toBe("window_full");
     expect(monthly!.windowApiSpendUsd).toBeCloseTo(88.0, 8);
     expect(monthly!.fullWindowValueUsd).toBeCloseTo(110.0, 8);
-    expect(monthly!.proratedSubscriptionUsd).toBeCloseTo(40.0, 8);
-    expect(monthly!.apiMultiplier).toBeCloseTo(110.0 / 40.0, 8);
+    expect(monthly!.proratedSubscriptionUsd).toBeCloseTo(100.0, 8);
+    expect(monthly!.apiMultiplier).toBeCloseTo(110.0 / 100.0, 8);
 
     // Secondary pool preserves Droid Core windows.
     expect(result.secondaryPools).toHaveLength(1);
@@ -278,7 +278,7 @@ describe("usageValuationMath", () => {
     expect(monthly.snapshotDeltaUsedPercent).toBe(25);
     expect(monthly.snapshotDeltaApiUsd).toBeCloseTo(12.5, 8);
     expect(monthly.fullWindowValueUsd).toBeCloseTo(50.0, 8);
-    expect(monthly.apiMultiplier).toBeCloseTo(50.0 / 40.0, 8);
+    expect(monthly.apiMultiplier).toBeCloseTo(50.0 / 100.0, 8);
 
     // BYOK appears in realtimeSummary.models and byokApiCostUsd, but NOT in subscription windows.
     expect(result.realtimeSummary.byokApiCostUsd).toBeCloseTo(100.0, 8);
@@ -488,7 +488,16 @@ describe("usageValuationMath", () => {
         planHint: "pro_plus",
         customPlans: {},
       }),
-    ).toEqual({ monthlyPriceUsd: 40, planLabel: "Pro+", source: "inferred" });
+    ).toEqual({ monthlyPriceUsd: 100, planLabel: "Pro+", source: "inferred" });
+
+    expect(
+      resolveSubscriptionPlan({
+        instanceId: "droid",
+        driver: "droid",
+        planHint: "Factory Pro+ Subscription",
+        customPlans: {},
+      }),
+    ).toEqual({ monthlyPriceUsd: 100, planLabel: "Pro+", source: "inferred" });
 
     expect(
       resolveSubscriptionPlan({
