@@ -22,6 +22,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import type { DroidSettings } from "../settings.ts";
+import { readDroidCurrentOrgId } from "./status.ts";
 
 const DROID_LOG_FILE_PATTERN = /^droid-log-single\.log(?:\..+)?$/;
 const STREAMING_RESULT_MARKER = "[Agent] Streaming result | Context: ";
@@ -29,6 +30,9 @@ const DROID_CACHE_FILE_NAME = "droid-log-scan-cache-v1.json";
 const DROID_CACHE_VERSION = 1 as const;
 const PERSIST_DEBOUNCE_MS = 2_000;
 const JSONL_TAIL_READ_BYTES = 16_384;
+const SESSION_HEADER_CHUNK_BYTES = 4_096;
+const SESSION_HEADER_MAX_BYTES = 262_144;
+const SESSION_ORG_MAX_DEPTH = 16;
 
 export interface DroidDetailedUsageRecord {
   readonly record: UsageRecord;
@@ -173,13 +177,22 @@ interface CachedSettingsFile {
 interface CachedHomeScan {
   readonly scannedAtMs: number;
   readonly coveredSinceMs: number;
+  /** The org the scan was filtered to; a different signed-in account invalidates the whole scan. */
+  readonly accountOrgId: string | undefined;
   readonly files: readonly { readonly path: string; readonly records: readonly UsageRecord[] }[];
   readonly missing: boolean;
   readonly error: boolean;
 }
 
+interface CachedSessionHeader {
+  readonly stamp: string;
+  readonly organizationId: string | undefined;
+  readonly callingSessionId: string | undefined;
+}
+
 const logFileCacheByHome = new Map<string, Map<string, CachedLogFile>>();
 const settingsFileCache = new Map<string, CachedSettingsFile>();
+const sessionHeaderCache = new Map<string, CachedSessionHeader>();
 const homeScanCache = new Map<string, CachedHomeScan>();
 const loadedStateDirs = new Set<string>();
 const persistStateByDir = new Map<
@@ -197,6 +210,7 @@ const scanLock = Semaphore.makeUnsafe(1);
 export function resetDroidUsageCachesForTest(): void {
   logFileCacheByHome.clear();
   settingsFileCache.clear();
+  sessionHeaderCache.clear();
   homeScanCache.clear();
   loadedStateDirs.clear();
 }
@@ -631,6 +645,88 @@ const isSymbolicLink = Effect.fnUntraced(function* (targetPath: string) {
   return yield* Effect.isSuccess(fileSystem.readLink(targetPath));
 });
 
+const EMPTY_SESSION_HEADER: CachedSessionHeader = {
+  stamp: "",
+  organizationId: undefined,
+  callingSessionId: undefined,
+};
+
+/** Reads the `session_start` first line's org fields; a damaged or rotated header is simply absent. */
+const readSessionHeader = Effect.fn("droidUsage.readSessionHeader")(function* (jsonlPath: string) {
+  return yield* Effect.tryPromise({
+    try: async (): Promise<CachedSessionHeader> => {
+      const stat = await NodeFSP.stat(jsonlPath, { bigint: true });
+      if (!stat.isFile() || stat.size === 0n) {
+        sessionHeaderCache.delete(jsonlPath);
+        return EMPTY_SESSION_HEADER;
+      }
+      const stamp = `${stat.size}:${stat.mtimeNs}`;
+      const cached = sessionHeaderCache.get(jsonlPath);
+      if (cached !== undefined && cached.stamp === stamp) return cached;
+
+      const handle = await NodeFSP.open(jsonlPath, "r");
+      let header: CachedSessionHeader;
+      try {
+        const fileBytes = Math.min(Number(stat.size), SESSION_HEADER_MAX_BYTES);
+        const chunks: Buffer[] = [];
+        let offset = 0;
+        while (offset < fileBytes) {
+          const toRead = Math.min(SESSION_HEADER_CHUNK_BYTES, fileBytes - offset);
+          const chunk = Buffer.allocUnsafe(toRead);
+          const { bytesRead } = await handle.read(chunk, 0, toRead, offset);
+          if (bytesRead === 0) break;
+          const slice = chunk.subarray(0, bytesRead);
+          const nl = slice.indexOf(0x0a);
+          if (nl >= 0) {
+            chunks.push(slice.subarray(0, nl));
+            break;
+          }
+          chunks.push(slice);
+          offset += bytesRead;
+        }
+        const line = Buffer.concat(chunks).toString("utf8").trim();
+        const decoded = line.startsWith("{") ? decodeUnknownJsonOption(line) : Option.none();
+        const fields = Option.isSome(decoded) ? asObject(decoded.value) : {};
+        const organizationId = asString(fields.organizationId);
+        const callingSessionId = asString(fields.callingSessionId);
+        header = {
+          stamp,
+          organizationId: organizationId.length > 0 ? organizationId : undefined,
+          callingSessionId: callingSessionId.length > 0 ? callingSessionId : undefined,
+        };
+      } finally {
+        await handle.close();
+      }
+      sessionHeaderCache.set(jsonlPath, header);
+      return header;
+    },
+    catch: () => undefined,
+  }).pipe(Effect.orElseSucceed(() => EMPTY_SESSION_HEADER));
+});
+
+/**
+ * Resolves the org a session belongs to, following `callingSessionId` so child sessions inherit
+ * their caller's org. Bounded because the parent chain is user-controlled file data.
+ */
+function makeSessionOrgResolver(
+  headers: ReadonlyMap<string, CachedSessionHeader>,
+): (sessionId: string) => string | undefined {
+  return (sessionId: string) => {
+    let current = sessionId;
+    const visited = new Set<string>();
+    for (let depth = 0; depth < SESSION_ORG_MAX_DEPTH; depth += 1) {
+      if (current.length === 0 || visited.has(current)) return undefined;
+      visited.add(current);
+      const header = headers.get(current);
+      if (header === undefined) return undefined;
+      if (header.organizationId !== undefined) return header.organizationId;
+      if (header.callingSessionId === undefined) return undefined;
+      current = header.callingSessionId;
+    }
+    return undefined;
+  };
+}
+
 const scanDroidHomeInternal = Effect.fn("droidUsage.scanHome")(function* (input: {
   readonly factoryHome: string;
   readonly windowStartMs: number;
@@ -642,6 +738,7 @@ const scanDroidHomeInternal = Effect.fn("droidUsage.scanHome")(function* (input:
     readonly detailedRecords: readonly DroidDetailedUsageRecord[];
     readonly logRecordsCount: number;
     readonly reconciledSessionsCount: number;
+    readonly accountOrgId: string | undefined;
     readonly missing: boolean;
     readonly error: boolean;
   },
@@ -660,13 +757,77 @@ const scanDroidHomeInternal = Effect.fn("droidUsage.scanHome")(function* (input:
   let error = false;
   let cacheDirty = false;
 
+  // Logs omit org IDs across account switches, so `~/.factory/sessions/**` headers
+  // are the only stable account attribution for historical records.
+  const currentOrgId = yield* readDroidCurrentOrgId(input.factoryHome);
+
   let homeLogCache = logFileCacheByHome.get(input.factoryHome);
   if (!homeLogCache) {
     homeLogCache = new Map();
     logFileCacheByHome.set(input.factoryHome, homeLogCache);
   }
 
-  // 1. Incrementally scan ~/.factory/logs/droid-log-single.log* by (dev:ino, byteOffset)
+  // 1. Walk ~/.factory/sessions once, collecting session headers and settings files to reconcile.
+  const sessionJsonlPaths = new Map<string, string>();
+  const settingsEntries: Array<{ readonly entryPath: string; readonly sessionId: string }> = [];
+  const directories = [sessionsDir];
+  while (directories.length > 0) {
+    const dir = directories.pop()!;
+    const names = yield* fileSystem.readDirectory(dir).pipe(
+      Effect.catchTags({
+        PlatformError: (cause) => {
+          if (!isNotFound(cause)) error = true;
+          return Effect.succeed([]);
+        },
+      }),
+    );
+    for (const name of names) {
+      const entryPath = path.join(dir, name);
+      if (yield* isSymbolicLink(entryPath)) continue;
+      if (name.endsWith(".settings.json")) {
+        foundAnySource = true;
+        settingsEntries.push({
+          entryPath,
+          sessionId: name.slice(0, -".settings.json".length),
+        });
+        continue;
+      }
+      const statOpt = yield* preciseStat(entryPath);
+      if (Option.isNone(statOpt)) continue;
+      if (statOpt.value.isDirectory()) {
+        directories.push(entryPath);
+        continue;
+      }
+      if (currentOrgId !== undefined && name.endsWith(".jsonl")) {
+        sessionJsonlPaths.set(name.slice(0, -".jsonl".length), entryPath);
+      }
+    }
+  }
+
+  const sessionHeaders = new Map<string, CachedSessionHeader>();
+  if (currentOrgId !== undefined) {
+    yield* Effect.forEach(
+      sessionJsonlPaths,
+      ([sessionId, jsonlPath]) =>
+        readSessionHeader(jsonlPath).pipe(
+          Effect.tap((header) =>
+            Effect.sync(() => {
+              if (header.organizationId !== undefined || header.callingSessionId !== undefined) {
+                sessionHeaders.set(sessionId, header);
+              }
+            }),
+          ),
+        ),
+      { concurrency: 8, discard: true },
+    );
+  }
+  const resolveSessionOrgId = makeSessionOrgResolver(sessionHeaders);
+  // Without a known account, every record is kept so existing home directories still report.
+  const inCurrentAccount = (sessionId: string) =>
+    currentOrgId === undefined || resolveSessionOrgId(sessionId) === currentOrgId;
+
+  // 2. Incrementally scan ~/.factory/logs/droid-log-single.log* by (dev:ino, byteOffset).
+  // Cached records stay account-agnostic; the filter runs when a scan produces its output.
   const logNames = yield* fileSystem.readDirectory(logsDir).pipe(
     Effect.map((names) =>
       names
@@ -756,6 +917,7 @@ const scanDroidHomeInternal = Effect.fn("droidUsage.scanHome")(function* (input:
       if (item.record.sessionId) {
         loggedSessionIds.add(item.record.sessionId);
       }
+      if (!inCurrentAccount(item.record.sessionId)) continue;
       if (!inWindow(item.record.timestampMs)) continue;
       if (item.record.dedupeKey !== null) {
         if (seenDedupeKeys.has(item.record.dedupeKey)) continue;
@@ -779,87 +941,59 @@ const scanDroidHomeInternal = Effect.fn("droidUsage.scanHome")(function* (input:
 
   const logRecordsCount = detailedRecords.length;
 
-  // 2. Reconcile ~/.factory/sessions/**/*.settings.json for sessions NOT present in logs
+  // 3. Reconcile ~/.factory/sessions/**/*.settings.json for sessions NOT present in logs
   let reconciledSessionsCount = 0;
-  const directories = [sessionsDir];
-  while (directories.length > 0) {
-    const dir = directories.pop()!;
-    const names = yield* fileSystem.readDirectory(dir).pipe(
-      Effect.catchTags({
-        PlatformError: (cause) => {
-          if (!isNotFound(cause)) error = true;
-          return Effect.succeed([]);
-        },
-      }),
-    );
-    for (const name of names) {
-      const entryPath = path.join(dir, name);
-      if (yield* isSymbolicLink(entryPath)) continue;
-      if (name.endsWith(".settings.json")) {
-        foundAnySource = true;
-        const sessionId = name.slice(0, -".settings.json".length);
-        // Never double-count sessions already represented in logs.
-        if (loggedSessionIds.has(sessionId)) continue;
+  for (const { entryPath, sessionId } of settingsEntries) {
+    if (!inCurrentAccount(sessionId)) continue;
+    // Never double-count sessions already represented in logs.
+    if (loggedSessionIds.has(sessionId)) continue;
 
-        const statOpt = yield* preciseStat(entryPath);
-        if (Option.isNone(statOpt) || !statOpt.value.isFile()) continue;
-        const stamp = `${statOpt.value.size}:${statOpt.value.mtimeNs}`;
+    const statOpt = yield* preciseStat(entryPath);
+    if (Option.isNone(statOpt) || !statOpt.value.isFile()) continue;
+    const stamp = `${statOpt.value.size}:${statOpt.value.mtimeNs}`;
 
-        let cachedSettings = settingsFileCache.get(entryPath);
-        if (cachedSettings === undefined || cachedSettings.stamp !== stamp) {
-          const rawOpt = yield* fileSystem.readFileString(entryPath).pipe(Effect.option);
-          if (Option.isNone(rawOpt)) {
-            error = true;
-            continue;
-          }
-          const decodedSettings = decodeUnknownJsonOption(rawOpt.value);
-          if (Option.isNone(decodedSettings)) {
-            continue;
-          }
-          const parsedJson = decodedSettings.value;
-          const doc = asObject(parsedJson);
-          let timestampMs = parseTimestampMs(doc.providerLockTimestamp);
-          if (timestampMs === null) {
-            timestampMs = yield* readSiblingJsonlTimestampMs(entryPath);
-          }
-          const parsedRecords = parseSessionSettingsRecords(sessionId, parsedJson, timestampMs);
-          cachedSettings = {
-            stamp,
-            sessionId,
-            timestampMs,
-            records: parsedRecords,
-          };
-          settingsFileCache.set(entryPath, cachedSettings);
-        }
-
-        if (cachedSettings.timestampMs === null || !inWindow(cachedSettings.timestampMs)) {
-          continue;
-        }
-        const fileRecords: UsageRecord[] = [];
-        for (const item of cachedSettings.records) {
-          if (item.record.dedupeKey !== null) {
-            if (seenDedupeKeys.has(item.record.dedupeKey)) continue;
-            seenDedupeKeys.add(item.record.dedupeKey);
-          }
-          fileRecords.push(item.record);
-          detailedRecords.push(item);
-        }
-        if (fileRecords.length > 0) {
-          reconciledSessionsCount += 1;
-          outputFiles.push({ path: entryPath, records: fileRecords });
-        }
-      } else if (!name.includes(".")) {
-        const statOpt = yield* preciseStat(entryPath);
-        if (Option.isSome(statOpt) && statOpt.value.isDirectory()) {
-          directories.push(entryPath);
-        }
-      } else {
-        // Handle workspace-encoded directories like `-Users-foo-bar.baz`
-        const statOpt = yield* preciseStat(entryPath);
-        if (Option.isSome(statOpt) && statOpt.value.isDirectory()) {
-          directories.push(entryPath);
-        }
+    let cachedSettings = settingsFileCache.get(entryPath);
+    if (cachedSettings === undefined || cachedSettings.stamp !== stamp) {
+      const rawOpt = yield* fileSystem.readFileString(entryPath).pipe(Effect.option);
+      if (Option.isNone(rawOpt)) {
+        error = true;
+        continue;
       }
+      const decodedSettings = decodeUnknownJsonOption(rawOpt.value);
+      if (Option.isNone(decodedSettings)) {
+        continue;
+      }
+      const parsedJson = decodedSettings.value;
+      const doc = asObject(parsedJson);
+      let timestampMs = parseTimestampMs(doc.providerLockTimestamp);
+      if (timestampMs === null) {
+        timestampMs = yield* readSiblingJsonlTimestampMs(entryPath);
+      }
+      const parsedRecords = parseSessionSettingsRecords(sessionId, parsedJson, timestampMs);
+      cachedSettings = {
+        stamp,
+        sessionId,
+        timestampMs,
+        records: parsedRecords,
+      };
+      settingsFileCache.set(entryPath, cachedSettings);
+    }
+
+    if (cachedSettings.timestampMs === null || !inWindow(cachedSettings.timestampMs)) {
+      continue;
+    }
+    const fileRecords: UsageRecord[] = [];
+    for (const item of cachedSettings.records) {
+      if (item.record.dedupeKey !== null) {
+        if (seenDedupeKeys.has(item.record.dedupeKey)) continue;
+        seenDedupeKeys.add(item.record.dedupeKey);
+      }
+      fileRecords.push(item.record);
+      detailedRecords.push(item);
+    }
+    if (fileRecords.length > 0) {
+      reconciledSessionsCount += 1;
+      outputFiles.push({ path: entryPath, records: fileRecords });
     }
   }
 
@@ -872,6 +1006,7 @@ const scanDroidHomeInternal = Effect.fn("droidUsage.scanHome")(function* (input:
     detailedRecords,
     logRecordsCount,
     reconciledSessionsCount,
+    accountOrgId: currentOrgId,
     missing: !foundAnySource && !error,
     error,
   };
@@ -974,10 +1109,13 @@ export const droidUsageReader: ProviderUsageReader<DroidSettings, DroidUsageRead
       (dir) =>
         Effect.gen(function* () {
           const cached = homeScanCache.get(dir);
+          // A different signed-in org must not serve the previous account's cached scan.
+          const cachedMatchesAccount =
+            cached !== undefined && cached.accountOrgId === (yield* readDroidCurrentOrgId(dir));
           if (
             maxStaleMs !== undefined &&
             maxStaleMs > 0 &&
-            cached !== undefined &&
+            cachedMatchesAccount &&
             cached.coveredSinceMs <= windowStartMs &&
             nowMs - cached.scannedAtMs <= maxStaleMs
           ) {
@@ -990,7 +1128,7 @@ export const droidUsageReader: ProviderUsageReader<DroidSettings, DroidUsageRead
           }
           if (
             fromMemory === true &&
-            cached !== undefined &&
+            cachedMatchesAccount &&
             cached.coveredSinceMs <= windowStartMs
           ) {
             return {
@@ -1011,6 +1149,7 @@ export const droidUsageReader: ProviderUsageReader<DroidSettings, DroidUsageRead
             homeScanCache.set(dir, {
               scannedAtMs: yield* Clock.currentTimeMillis,
               coveredSinceMs: windowStartMs,
+              accountOrgId: result.accountOrgId,
               files: result.files,
               missing: result.missing,
               error: false,

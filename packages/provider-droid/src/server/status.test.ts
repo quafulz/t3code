@@ -10,7 +10,7 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { DroidSettings } from "../settings.ts";
-import { checkDroidProviderStatus, parseDroidExecHelpModels } from "./status.ts";
+import { checkDroidProviderStatus, droidPlanLabel, parseDroidExecHelpModels } from "./status.ts";
 
 const encoder = new TextEncoder();
 const decodeDroidSettings = Schema.decodeEffect(DroidSettings);
@@ -192,6 +192,103 @@ describe("checkDroidProviderStatus", () => {
       expect(draft.enabled).toBe(false);
       expect(draft.status).toBe("disabled");
       expect(spawned).toBe(0);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it("formats Droid subscription tiers to match Codex subscription labels", () => {
+    expect(droidPlanLabel("pro")).toBe("Factory Pro Subscription");
+    expect(droidPlanLabel("pro_plus")).toBe("Factory Pro+ Subscription");
+    expect(droidPlanLabel("pro+")).toBe("Factory Pro+ Subscription");
+    expect(droidPlanLabel("max")).toBe("Factory Max Subscription");
+    expect(droidPlanLabel("free")).toBe("Factory Free Subscription");
+    expect(droidPlanLabel("custom_tier")).toBe("Factory Custom Tier Subscription");
+    expect(droidPlanLabel("")).toBeUndefined();
+    expect(droidPlanLabel(undefined)).toBeUndefined();
+  });
+
+  it.effect(
+    "reads factoryTier from org-managed-settings.cache.json (Plan A) and falls back to latest log tail (Plan B)",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const tmp = yield* fs.makeTempDirectoryScoped({ prefix: "t3-droid-tier-" });
+        const factoryHome = path.join(tmp, ".factory");
+        const logsDir = path.join(factoryHome, "logs");
+        yield* fs.makeDirectory(logsDir, { recursive: true });
+        yield* fs.writeFileString(path.join(factoryHome, "auth.v2.file"), "DO_NOT_READ");
+        yield* fs.writeFileString(
+          path.join(logsDir, "droid-log-single.log"),
+          [
+            "2026-12-14T08:00:00Z INFO startup",
+            `2026-12-14T08:01:00Z INFO [Agent] Streaming result | Context: ${JSON.stringify({
+              tags: { modelId: "claude-opus-5-5", factoryTier: "max" },
+            })}`,
+          ].join("\n"),
+        );
+
+        const settings = yield* decodeDroidSettings({ enabled: true, homePath: factoryHome });
+
+        // Plan B: no managed cache yet -> reads latest log tail
+        const fromLog = yield* checkDroidProviderStatus(settings, { HOME: tmp }).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, makeFakeDroidSpawner({})),
+        );
+        expect(fromLog.status).toBe("ready");
+        expect(fromLog.auth).toEqual({
+          status: "authenticated",
+          label: "Factory Max Subscription",
+        });
+
+        // Plan A: managed cache present -> takes precedence over log tail
+        yield* fs.writeFileString(
+          path.join(factoryHome, "org-managed-settings.cache.json"),
+          JSON.stringify({ factoryTier: "pro_plus", cachedAt: 1797238113192 }),
+        );
+        const fromCache = yield* checkDroidProviderStatus(settings, { HOME: tmp }).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, makeFakeDroidSpawner({})),
+        );
+        expect(fromCache.status).toBe("ready");
+        expect(fromCache.auth).toEqual({
+          status: "authenticated",
+          label: "Factory Pro+ Subscription",
+        });
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("maps the signed-in org to auth.workspaceId and ignores a blank orgId", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tmp = yield* fs.makeTempDirectoryScoped({ prefix: "t3-droid-org-" });
+      const factoryHome = path.join(tmp, ".factory");
+      yield* fs.makeDirectory(factoryHome, { recursive: true });
+      yield* fs.writeFileString(path.join(factoryHome, "auth.v2.file"), "DO_NOT_READ");
+      const settings = yield* decodeDroidSettings({ enabled: true, homePath: factoryHome });
+
+      yield* fs.writeFileString(
+        path.join(factoryHome, "org-managed-settings.cache.json"),
+        JSON.stringify({ orgId: "org-a", factoryTier: "pro_plus" }),
+      );
+      const withOrg = yield* checkDroidProviderStatus(settings, { HOME: tmp }).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, makeFakeDroidSpawner({})),
+      );
+      expect(withOrg.auth).toEqual({
+        status: "authenticated",
+        label: "Factory Pro+ Subscription",
+        workspaceId: "org-a",
+      });
+
+      yield* fs.writeFileString(
+        path.join(factoryHome, "org-managed-settings.cache.json"),
+        JSON.stringify({ orgId: "   ", factoryTier: "pro_plus" }),
+      );
+      const blankOrg = yield* checkDroidProviderStatus(settings, { HOME: tmp }).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, makeFakeDroidSpawner({})),
+      );
+      expect(blankOrg.auth).toEqual({
+        status: "authenticated",
+        label: "Factory Pro+ Subscription",
+      });
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

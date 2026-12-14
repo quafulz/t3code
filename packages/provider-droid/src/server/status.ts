@@ -28,6 +28,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 import { ChildProcess, type ChildProcessSpawner } from "effect/process";
 
 import type { DroidSettings } from "../settings.ts";
@@ -52,6 +53,11 @@ const DROID_AUTH_MARKER_FILES = [
   "auth.encrypted",
   "auth.json",
 ] as const;
+
+const ORG_MANAGED_SETTINGS_CACHE_FILE = "org-managed-settings.cache.json";
+const DROID_LOG_FILE_PATTERN = /^droid-log-single\.log(?:\..+)?$/;
+const STREAMING_RESULT_MARKER = "[Agent] Streaming result | Context: ";
+const LOG_TAIL_READ_BYTES = 65_536;
 
 const DROID_FALLBACK_MODELS: ReadonlyArray<ServerProviderModel> = [
   {
@@ -199,6 +205,148 @@ export const resolveDroidHomePath = Effect.fn("DroidProvider.resolveDroidHomePat
   return path.join(homeDirectory, ".factory");
 });
 
+export function droidPlanLabel(tier: string | undefined): string | undefined {
+  const trimmed = tier?.trim();
+  if (!trimmed) return undefined;
+  const normalized = trimmed.toLowerCase();
+  switch (normalized) {
+    case "free":
+      return "Factory Free Subscription";
+    case "pro":
+      return "Factory Pro Subscription";
+    case "pro_plus":
+    case "pro+":
+    case "pro plus":
+      return "Factory Pro+ Subscription";
+    case "max":
+      return "Factory Max Subscription";
+    case "team":
+      return "Factory Team Subscription";
+    case "business":
+      return "Factory Business Subscription";
+    case "enterprise":
+      return "Factory Enterprise Subscription";
+    default: {
+      const words = trimmed
+        .replaceAll(/[_-]+/g, " ")
+        .trim()
+        .split(/\s+/)
+        .filter((part) => part.length > 0)
+        .map((part) => part[0]!.toUpperCase() + part.slice(1));
+      if (words.length === 0) return undefined;
+      const formatted = words.join(" ");
+      return /subscription$/i.test(formatted)
+        ? `Factory ${formatted}`
+        : `Factory ${formatted} Subscription`;
+    }
+  }
+}
+
+export function extractFactoryTierFromLogText(text: string): string | undefined {
+  const lines = text.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i]!;
+    const markerIndex = line.indexOf(STREAMING_RESULT_MARKER);
+    if (markerIndex < 0) continue;
+    const jsonText = line.slice(markerIndex + STREAMING_RESULT_MARKER.length).trim();
+    if (!jsonText.startsWith("{")) continue;
+    try {
+      const parsed: unknown = JSON.parse(jsonText);
+      if (typeof parsed !== "object" || parsed === null) continue;
+      const tags = (parsed as { readonly tags?: unknown }).tags;
+      if (typeof tags !== "object" || tags === null) continue;
+      const tier = (tags as { readonly factoryTier?: unknown }).factoryTier;
+      if (typeof tier === "string" && tier.trim().length > 0) {
+        return tier.trim();
+      }
+    } catch {
+      continue;
+    }
+  }
+  return undefined;
+}
+
+const OrgManagedSettingsCacheSchema = Schema.fromJsonString(
+  Schema.Struct({
+    factoryTier: Schema.optional(Schema.String),
+    orgId: Schema.optional(Schema.String),
+  }),
+);
+const decodeOrgManagedSettingsCache = Schema.decodeUnknownOption(OrgManagedSettingsCacheSchema);
+
+const readManagedCache = Effect.fn("DroidProvider.readManagedCache")(function* (
+  factoryHome: string,
+): Effect.fn.Return<
+  { readonly factoryTier?: string; readonly orgId?: string },
+  never,
+  FileSystem.FileSystem | Path.Path
+> {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const cachePath = path.join(factoryHome, ORG_MANAGED_SETTINGS_CACHE_FILE);
+  const raw = yield* fs.readFileString(cachePath).pipe(Effect.option);
+  if (Option.isNone(raw)) return {};
+  const decoded = decodeOrgManagedSettingsCache(raw.value);
+  if (Option.isNone(decoded)) return {};
+  const tier = decoded.value.factoryTier?.trim();
+  const orgId = decoded.value.orgId?.trim();
+  return {
+    ...(tier && tier.length > 0 ? { factoryTier: tier } : {}),
+    ...(orgId && orgId.length > 0 ? { orgId } : {}),
+  };
+});
+
+/** The signed-in Factory org, read only from `org-managed-settings.cache.json` (never `auth*`). */
+export const readDroidCurrentOrgId = Effect.fn("DroidProvider.readDroidCurrentOrgId")(function* (
+  factoryHome: string,
+) {
+  return (yield* readManagedCache(factoryHome)).orgId;
+});
+
+const readFactoryTierFromLatestLogTail = Effect.fn(
+  "DroidProvider.readFactoryTierFromLatestLogTail",
+)(function* (factoryHome: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const logsDir = path.join(factoryHome, "logs");
+  const entries = yield* fs.readDirectory(logsDir).pipe(Effect.option);
+  if (Option.isNone(entries)) return undefined;
+
+  const candidates: Array<{ readonly filePath: string; readonly mtimeMs: number }> = [];
+  for (const name of entries.value) {
+    if (!DROID_LOG_FILE_PATTERN.test(name)) continue;
+    const filePath = path.join(logsDir, name);
+    const info = yield* fs.stat(filePath).pipe(Effect.option);
+    if (Option.isNone(info) || info.value.type !== "File") continue;
+    const mtimeMs = Option.match(info.value.mtime, {
+      onNone: () => 0,
+      onSome: (date) => date.getTime(),
+    });
+    candidates.push({ filePath, mtimeMs });
+  }
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  for (const candidate of candidates) {
+    const tailText = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const handle = yield* fs.open(candidate.filePath, { flag: "r" });
+        const size = Number((yield* handle.stat).size);
+        if (size <= 0) return "";
+        const start = Math.max(0, size - LOG_TAIL_READ_BYTES);
+        yield* handle.seek(BigInt(start), "start");
+        const bytes = yield* handle.readAlloc(size - start);
+        return Option.match(bytes, {
+          onNone: () => "",
+          onSome: (value) => new TextDecoder().decode(value),
+        });
+      }),
+    ).pipe(Effect.orElseSucceed(() => ""));
+    const tier = extractFactoryTierFromLogText(tailText);
+    if (tier !== undefined) return tier;
+  }
+  return undefined;
+});
+
 /**
  * Checks Factory Droid authentication passively.
  * Never reads the contents of any `~/.factory/auth*` file—existence check only.
@@ -222,9 +370,12 @@ const checkDroidAuth = Effect.fn("DroidProvider.checkDroidAuth")(function* (
       .exists(path.join(factoryHome, fileName))
       .pipe(Effect.orElseSucceed(() => false));
     if (exists) {
+      const managed = yield* readManagedCache(factoryHome);
+      const tier = managed.factoryTier ?? (yield* readFactoryTierFromLatestLogTail(factoryHome));
       return {
         status: "authenticated",
-        label: "Factory account",
+        label: droidPlanLabel(tier) ?? "Factory account",
+        ...(managed.orgId === undefined ? {} : { workspaceId: managed.orgId }),
       };
     }
   }
