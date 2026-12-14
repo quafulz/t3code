@@ -13427,26 +13427,6 @@
   "e91952ce5869d80c": "now",
   "3ea437f214bc0c1d": "Back",
   "216ab7514aea1d61": "Start without an agent",
-  "b089e0792d542bed": [
-    "T3 Code collects pseudonymous product usage data to improve the app. To opt out, see the",
-    " ",
-    {
-      "t": "a",
-      "i": 1,
-      "c": "privacy policy"
-    },
-    "."
-  ],
-  "b33f35083757b42c": [
-    "See the",
-    " ",
-    {
-      "t": "a",
-      "i": 1,
-      "c": "privacy policy"
-    },
-    "."
-  ],
   "f77d000c0710f066": "Turn on",
   "867aad9fa51d58df": "Set up all",
   "d45aa3e45e1f98e3": [
@@ -19624,8 +19604,7 @@
   ],
   "f21837892a7c1322": "See your agents, import projects, and set up your phone.",
   "4caaafb5bd6e5556": "Legal",
-  "3f03f3e80b3c8c28": "How we handle your data, including the pseudonymous product usage data T3 Code collects.",
-  "839480a750be0623": ["How we handle your data. ", ["telemetryOff"]],
+  "e36a9e484510a94c": "How we handle your data.",
   "54519fa37a8ba2b2": "Notices for dependencies, assets, and optional tools used by T3 Code.",
   "bfd4ecb7c3b3287e": "Open downloads",
   "e39a57514be028e9": "Review",
@@ -22579,7 +22558,6 @@
   "b29c533ced7a7884": "Daily processed tokens by provider",
   "5785fd3d7b2b3e8d": "Daily cost by provider",
   "56e9977175a77bfd": "Could not load agent valuation for this environment.",
-  "5590e46f39b10173": "Window full",
   "38243122e4429461": "Snapshot delta",
   "36fff783f31aea28": "Est. from weekly",
   "1030f6b77f44229e": "Low data",

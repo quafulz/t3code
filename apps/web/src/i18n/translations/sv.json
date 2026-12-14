@@ -13576,26 +13576,6 @@
   "e91952ce5869d80c": "nu",
   "3ea437f214bc0c1d": "Tillbaka",
   "216ab7514aea1d61": "Starta utan agent",
-  "b089e0792d542bed": [
-    "T3 Code samlar in pseudonyma produktanvändningsdata för att förbättra appen. Se",
-    " ",
-    {
-      "t": "a",
-      "i": 1,
-      "c": "integritetspolicyn"
-    },
-    " för att välja bort det."
-  ],
-  "b33f35083757b42c": [
-    "Se",
-    " ",
-    {
-      "t": "a",
-      "i": 1,
-      "c": "integritetspolicyn"
-    },
-    "."
-  ],
   "f77d000c0710f066": "Aktivera",
   "867aad9fa51d58df": "Konfigurera alla",
   "d45aa3e45e1f98e3": [
@@ -19732,8 +19712,7 @@
   ],
   "f21837892a7c1322": "Se dina agenter, importera projekt och konfigurera din telefon.",
   "4caaafb5bd6e5556": "Juridiskt",
-  "3f03f3e80b3c8c28": "Hur vi hanterar dina data, inklusive de pseudonyma produktanvändningsdata som T3 Code samlar in.",
-  "839480a750be0623": ["Hur vi hanterar dina data. ", ["telemetryOff"]],
+  "e36a9e484510a94c": "How we handle your data.",
   "54519fa37a8ba2b2": "Meddelanden för beroenden, resurser och valfria verktyg som T3 Code använder.",
   "bfd4ecb7c3b3287e": "Öppna nedladdningssidan",
   "e39a57514be028e9": "Granska",
@@ -22712,7 +22691,6 @@
   "b29c533ced7a7884": "Bearbetade token per dag per leverantör",
   "5785fd3d7b2b3e8d": "Kostnad per dag per leverantör",
   "56e9977175a77bfd": "Could not load agent valuation for this environment.",
-  "5590e46f39b10173": "Window full",
   "38243122e4429461": "Snapshot delta",
   "36fff783f31aea28": "Est. from weekly",
   "1030f6b77f44229e": "Low data",

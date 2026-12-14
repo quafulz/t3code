@@ -13717,26 +13717,6 @@
   "e91952ce5869d80c": "maintenant",
   "3ea437f214bc0c1d": "Retour",
   "216ab7514aea1d61": "Commencer sans agent",
-  "b089e0792d542bed": [
-    "T3 Code collecte des données d’utilisation du produit pseudonymisées pour améliorer l’app. Pour vous désinscrire, consultez la",
-    " ",
-    {
-      "t": "a",
-      "i": 1,
-      "c": "politique de confidentialité"
-    },
-    "."
-  ],
-  "b33f35083757b42c": [
-    "Consultez la",
-    " ",
-    {
-      "t": "a",
-      "i": 1,
-      "c": "politique de confidentialité"
-    },
-    "."
-  ],
   "f77d000c0710f066": "Activer",
   "867aad9fa51d58df": "Tout configurer",
   "d45aa3e45e1f98e3": [
@@ -19946,8 +19926,7 @@
   ],
   "f21837892a7c1322": "Voyez vos agents, importez des projets et configurez votre téléphone.",
   "4caaafb5bd6e5556": "Mentions légales",
-  "3f03f3e80b3c8c28": "Comment nous traitons vos données, y compris les données d’utilisation du produit pseudonymisées collectées par T3 Code.",
-  "839480a750be0623": ["Comment nous traitons vos données. ", ["telemetryOff"]],
+  "e36a9e484510a94c": "How we handle your data.",
   "54519fa37a8ba2b2": "Mentions relatives aux dépendances, ressources et outils facultatifs utilisés par T3 Code.",
   "bfd4ecb7c3b3287e": "Voir les téléchargements",
   "e39a57514be028e9": "Consulter",
@@ -22976,7 +22955,6 @@
   "b29c533ced7a7884": "Tokens traités par jour et par fournisseur",
   "5785fd3d7b2b3e8d": "Coût par jour et par fournisseur",
   "56e9977175a77bfd": "Could not load agent valuation for this environment.",
-  "5590e46f39b10173": "Window full",
   "38243122e4429461": "Snapshot delta",
   "36fff783f31aea28": "Est. from weekly",
   "1030f6b77f44229e": "Low data",

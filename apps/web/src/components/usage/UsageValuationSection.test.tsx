@@ -9,6 +9,7 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  basisBadgeProps,
   collectVisibleAgents,
   formatMultiplier,
   parseMonthlyPriceInput,
@@ -163,5 +164,21 @@ describe("UsageValuationSection pure logic", () => {
     expect(
       collectVisibleAgents(onlyPrimary, new Set()).map((item) => item.agent.displayName),
     ).toEqual(["Codex", "Factory Droid"]);
+  });
+
+  it("hides the Window full badge while preserving non-standard basis badges", () => {
+    expect(basisBadgeProps("window_full")).toBeNull();
+    expect(basisBadgeProps("snapshot_delta")).toEqual({
+      label: "Snapshot delta",
+      variant: "info",
+    });
+    expect(basisBadgeProps("extrapolated_from_weekly")).toEqual({
+      label: "Est. from weekly",
+      variant: "secondary",
+    });
+    expect(basisBadgeProps("insufficient_data")).toEqual({
+      label: "Low data",
+      variant: "warning",
+    });
   });
 });

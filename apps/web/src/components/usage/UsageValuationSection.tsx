@@ -185,16 +185,13 @@ export function toLimitWindow(input: {
   };
 }
 
-function basisBadgeProps(basis: UsageValuationBasis): {
+export function basisBadgeProps(basis: UsageValuationBasis): {
   readonly label: string;
-  readonly variant: "success" | "info" | "secondary" | "warning";
-} {
+  readonly variant: "info" | "secondary" | "warning";
+} | null {
   switch (basis) {
     case "window_full":
-      return {
-        label: msg("Window full"),
-        variant: "success",
-      };
+      return null;
     case "snapshot_delta":
       return {
         label: msg("Snapshot delta"),
@@ -501,7 +498,7 @@ function WindowValuationCard({
     window.snapshotDeltaUsedPercent !== null ||
     window.snapshotDeltaApiUsd !== null;
 
-  const basisTooltip = (
+  const basisTooltip = basis ? (
     <div className="flex max-w-64 flex-col gap-1 text-xs">
       <span className="font-medium text-foreground">{m(basis.label)}</span>
       {window.note ? <span className="text-muted-foreground">{window.note}</span> : null}
@@ -511,7 +508,7 @@ function WindowValuationCard({
         </span>
       ) : null}
     </div>
-  );
+  ) : null;
 
   const multiplierText =
     window.apiMultiplier !== null
@@ -561,26 +558,28 @@ function WindowValuationCard({
             </span>
           )}
         </div>
-        {hasTooltipDetails ? (
-          <SharedTooltipTrigger
-            render={
-              <span
-                tabIndex={0}
-                className="inline-flex shrink-0 cursor-default rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-              />
-            }
-            label={basisTooltip}
-          >
+        {basis ? (
+          hasTooltipDetails ? (
+            <SharedTooltipTrigger
+              render={
+                <span
+                  tabIndex={0}
+                  className="inline-flex shrink-0 cursor-default rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                />
+              }
+              label={basisTooltip}
+            >
+              <Badge size="sm" variant={basis.variant}>
+                {m(basis.label)}
+                <InfoIcon className="size-2.5" aria-hidden />
+              </Badge>
+            </SharedTooltipTrigger>
+          ) : (
             <Badge size="sm" variant={basis.variant}>
               {m(basis.label)}
-              <InfoIcon className="size-2.5" aria-hidden />
             </Badge>
-          </SharedTooltipTrigger>
-        ) : (
-          <Badge size="sm" variant={basis.variant}>
-            {m(basis.label)}
-          </Badge>
-        )}
+          )
+        ) : null}
       </div>
 
       <div className="flex flex-col gap-1.5">
