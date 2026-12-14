@@ -228,6 +228,22 @@ describe("readDroidDetailedUsage", () => {
       expect(
         reloaded.records.reduce((sum, r) => sum + r.record.totals.uncachedInputTokens, 0),
       ).toBe(450);
+
+      // Even after the rotated .1 file is deleted by Droid, records inside windowStartMs stay retained in cache.
+      yield* fs.remove(rotatedPath);
+      resetDroidUsageCachesForTest();
+      const afterRotationDelete = yield* readDroidDetailedUsage({
+        factoryHome,
+        windowStartMs,
+        stateDir,
+      });
+      expect(afterRotationDelete.records).toHaveLength(3);
+      expect(
+        afterRotationDelete.records.reduce(
+          (sum, r) => sum + r.record.totals.uncachedInputTokens,
+          0,
+        ),
+      ).toBe(450);
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
@@ -340,6 +356,48 @@ describe("readDroidDetailedUsage", () => {
 
         // Confirm sess-no-ts was NOT fabricated using file mtime.
         expect(result.records.find((r) => r.record.sessionId === "sess-no-ts")).toBeUndefined();
+
+        // Session D has 1 recent turn in logs (200/40) and earlier rotated turns in settings.json (500/100) -> recovers delta (300/60).
+        const partialLogLine = makeStreamingLogLine({
+          timestamp: "2026-04-15T10:00:00.000Z",
+          modelId: "gpt-6-luna",
+          sessionId: "sess-partial",
+          isByok: "false",
+          inputTokens: 200,
+          outputTokens: 40,
+        });
+        yield* fs.writeFileString(
+          path.join(logsDir, "droid-log-single.log"),
+          `${logLine}\n${partialLogLine}\n`,
+        );
+        yield* fs.writeFileString(
+          path.join(projectDir, "sess-partial.settings.json"),
+          JSON.stringify({
+            tokenUsage: {
+              byModel: {
+                "gpt-6-luna": { inputTokens: 500, outputTokens: 100, modelCalls: 3 },
+              },
+            },
+          }),
+        );
+        yield* fs.writeFileString(
+          path.join(projectDir, "sess-partial.jsonl"),
+          `${JSON.stringify({ timestamp: "2026-04-15T09:45:00.000Z" })}\n`,
+        );
+
+        resetDroidUsageCachesForTest();
+        const withPartial = yield* readDroidDetailedUsage({
+          factoryHome,
+          windowStartMs: Date.parse("2026-04-15T00:00:00.000Z"),
+        });
+        const partialRecords = withPartial.records.filter(
+          (r) => r.record.sessionId === "sess-partial",
+        );
+        expect(partialRecords).toHaveLength(2);
+        expect(partialRecords.reduce((s, r) => s + r.record.totals.uncachedInputTokens, 0)).toBe(
+          500,
+        );
+        expect(partialRecords.reduce((s, r) => s + r.record.totals.outputTokens, 0)).toBe(100);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

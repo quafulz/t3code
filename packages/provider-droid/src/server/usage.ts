@@ -731,6 +731,7 @@ const scanDroidHomeInternal = Effect.fn("droidUsage.scanHome")(function* (input:
   readonly factoryHome: string;
   readonly windowStartMs: number;
   readonly windowEndMs?: number;
+  readonly retentionCutoffMs?: number;
   readonly stateDir?: string;
 }): Effect.fn.Return<
   {
@@ -848,10 +849,65 @@ const scanDroidHomeInternal = Effect.fn("droidUsage.scanHome")(function* (input:
   const outputFiles: Array<{ path: string; records: UsageRecord[] }> = [];
   const detailedRecords: DroidDetailedUsageRecord[] = [];
   const loggedSessionIds = new Set<string>();
+  const loggedTotalsBySession = new Map<
+    string,
+    Map<
+      string,
+      {
+        uncachedInputTokens: number;
+        cachedInputTokens: number;
+        cacheCreationTokens: number;
+        outputTokens: number;
+        reasoningTokens: number;
+      }
+    >
+  >();
   const seenDedupeKeys = new Set<string>();
 
   const inWindow = (ts: number) =>
     ts >= input.windowStartMs && (input.windowEndMs === undefined || ts <= input.windowEndMs);
+
+  const retentionFloorMs =
+    input.retentionCutoffMs === undefined
+      ? input.windowStartMs
+      : Math.min(input.windowStartMs, input.retentionCutoffMs);
+
+  const recordLoggedItem = (item: DroidDetailedUsageRecord, fileWindowRecords: UsageRecord[]) => {
+    if (item.record.sessionId) {
+      loggedSessionIds.add(item.record.sessionId);
+    }
+    if (!inCurrentAccount(item.record.sessionId)) return;
+    if (item.record.dedupeKey !== null) {
+      if (seenDedupeKeys.has(item.record.dedupeKey)) return;
+      seenDedupeKeys.add(item.record.dedupeKey);
+    }
+    if (item.record.sessionId) {
+      let modelMap = loggedTotalsBySession.get(item.record.sessionId);
+      if (modelMap === undefined) {
+        modelMap = new Map();
+        loggedTotalsBySession.set(item.record.sessionId, modelMap);
+      }
+      let modelTotals = modelMap.get(item.rawModelId);
+      if (modelTotals === undefined) {
+        modelTotals = {
+          uncachedInputTokens: 0,
+          cachedInputTokens: 0,
+          cacheCreationTokens: 0,
+          outputTokens: 0,
+          reasoningTokens: 0,
+        };
+        modelMap.set(item.rawModelId, modelTotals);
+      }
+      modelTotals.uncachedInputTokens += item.record.totals.uncachedInputTokens;
+      modelTotals.cachedInputTokens += item.record.totals.cachedInputTokens;
+      modelTotals.cacheCreationTokens += item.record.totals.cacheCreationTokens;
+      modelTotals.outputTokens += item.record.totals.outputTokens;
+      modelTotals.reasoningTokens += item.record.totals.reasoningTokens;
+    }
+    if (!inWindow(item.record.timestampMs)) return;
+    fileWindowRecords.push(item.record);
+    detailedRecords.push(item);
+  };
 
   for (const name of logNames) {
     const filePath = path.join(logsDir, name);
@@ -914,39 +970,42 @@ const scanDroidHomeInternal = Effect.fn("droidUsage.scanHome")(function* (input:
 
     const fileWindowRecords: UsageRecord[] = [];
     for (const item of entry.records) {
-      if (item.record.sessionId) {
-        loggedSessionIds.add(item.record.sessionId);
-      }
-      if (!inCurrentAccount(item.record.sessionId)) continue;
-      if (!inWindow(item.record.timestampMs)) continue;
-      if (item.record.dedupeKey !== null) {
-        if (seenDedupeKeys.has(item.record.dedupeKey)) continue;
-        seenDedupeKeys.add(item.record.dedupeKey);
-      }
-      fileWindowRecords.push(item.record);
-      detailedRecords.push(item);
+      recordLoggedItem(item, fileWindowRecords);
     }
     outputFiles.push({ path: filePath, records: fileWindowRecords });
   }
 
-  // Prune deleted rotated log files from cache.
-  if (!error) {
-    for (const cachedFileId of homeLogCache.keys()) {
-      if (!liveFileIds.has(cachedFileId)) {
+  // Keep cached records from rotated-out logs while they remain inside the retention window.
+  for (const [cachedFileId, entry] of homeLogCache) {
+    if (liveFileIds.has(cachedFileId)) continue;
+    const retained = entry.records.filter((item) => item.record.timestampMs >= retentionFloorMs);
+    if (retained.length === 0) {
+      if (!error) {
         homeLogCache.delete(cachedFileId);
         cacheDirty = true;
       }
+      continue;
+    }
+    foundAnySource = true;
+    if (!error && retained.length !== entry.records.length) {
+      entry.records = retained;
+      cacheDirty = true;
+    }
+    const fileWindowRecords: UsageRecord[] = [];
+    for (const item of retained) {
+      recordLoggedItem(item, fileWindowRecords);
+    }
+    if (fileWindowRecords.length > 0) {
+      outputFiles.push({ path: entry.lastPath, records: fileWindowRecords });
     }
   }
 
   const logRecordsCount = detailedRecords.length;
 
-  // 3. Reconcile ~/.factory/sessions/**/*.settings.json for sessions NOT present in logs
+  // 3. Reconcile ~/.factory/sessions/**/*.settings.json for unlogged sessions or rotated log deltas.
   let reconciledSessionsCount = 0;
   for (const { entryPath, sessionId } of settingsEntries) {
     if (!inCurrentAccount(sessionId)) continue;
-    // Never double-count sessions already represented in logs.
-    if (loggedSessionIds.has(sessionId)) continue;
 
     const statOpt = yield* preciseStat(entryPath);
     if (Option.isNone(statOpt) || !statOpt.value.isFile()) continue;
@@ -982,14 +1041,65 @@ const scanDroidHomeInternal = Effect.fn("droidUsage.scanHome")(function* (input:
     if (cachedSettings.timestampMs === null || !inWindow(cachedSettings.timestampMs)) {
       continue;
     }
+    const isPartiallyLogged = loggedSessionIds.has(sessionId);
+    const sessionLogModels = isPartiallyLogged ? loggedTotalsBySession.get(sessionId) : undefined;
     const fileRecords: UsageRecord[] = [];
     for (const item of cachedSettings.records) {
-      if (item.record.dedupeKey !== null) {
-        if (seenDedupeKeys.has(item.record.dedupeKey)) continue;
-        seenDedupeKeys.add(item.record.dedupeKey);
+      let emitted = item;
+      if (isPartiallyLogged) {
+        let loggedUncached = 0;
+        let loggedCached = 0;
+        let loggedCacheWrite = 0;
+        let loggedOutput = 0;
+        let loggedReasoning = 0;
+        if (sessionLogModels !== undefined) {
+          if (item.rawModelId === "unattributed") {
+            for (const t of sessionLogModels.values()) {
+              loggedUncached += t.uncachedInputTokens;
+              loggedCached += t.cachedInputTokens;
+              loggedCacheWrite += t.cacheCreationTokens;
+              loggedOutput += t.outputTokens;
+              loggedReasoning += t.reasoningTokens;
+            }
+          } else {
+            const matched =
+              sessionLogModels.get(item.rawModelId) ?? sessionLogModels.get(item.record.model);
+            if (matched !== undefined) {
+              loggedUncached = matched.uncachedInputTokens;
+              loggedCached = matched.cachedInputTokens;
+              loggedCacheWrite = matched.cacheCreationTokens;
+              loggedOutput = matched.outputTokens;
+              loggedReasoning = matched.reasoningTokens;
+            }
+          }
+        }
+        const deltaTotals = {
+          uncachedInputTokens: Math.max(0, item.record.totals.uncachedInputTokens - loggedUncached),
+          cachedInputTokens: Math.max(0, item.record.totals.cachedInputTokens - loggedCached),
+          cacheCreationTokens: Math.max(
+            0,
+            item.record.totals.cacheCreationTokens - loggedCacheWrite,
+          ),
+          outputTokens: Math.max(0, item.record.totals.outputTokens - loggedOutput),
+          reasoningTokens: Math.max(0, item.record.totals.reasoningTokens - loggedReasoning),
+        };
+        if (totalTokens(deltaTotals) === 0 && deltaTotals.reasoningTokens === 0) continue;
+        const { modelCalls: _modelCalls, ...baseRecord } = item.record;
+        emitted = {
+          ...item,
+          record: {
+            ...baseRecord,
+            totals: deltaTotals,
+            dedupeKey: `droid:settings-delta:${sessionId}:${item.rawModelId}`,
+          },
+        };
       }
-      fileRecords.push(item.record);
-      detailedRecords.push(item);
+      if (emitted.record.dedupeKey !== null) {
+        if (seenDedupeKeys.has(emitted.record.dedupeKey)) continue;
+        seenDedupeKeys.add(emitted.record.dedupeKey);
+      }
+      fileRecords.push(emitted.record);
+      detailedRecords.push(emitted);
     }
     if (fileRecords.length > 0) {
       reconciledSessionsCount += 1;
@@ -1087,6 +1197,7 @@ export const droidUsageReader: ProviderUsageReader<DroidSettings, DroidUsageRead
   scan: Effect.fn("droidUsageReader.scan")(function* ({
     instances,
     windowStartMs,
+    retentionCutoffMs,
     fromMemory,
     maxStaleMs,
     stateDir,
@@ -1143,6 +1254,7 @@ export const droidUsageReader: ProviderUsageReader<DroidSettings, DroidUsageRead
           const result = yield* scanDroidHomeInternal({
             factoryHome: dir,
             windowStartMs,
+            ...(retentionCutoffMs === undefined ? {} : { retentionCutoffMs }),
             ...(stateDir === undefined ? {} : { stateDir }),
           });
           if (!result.error) {
