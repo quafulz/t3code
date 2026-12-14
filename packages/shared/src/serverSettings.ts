@@ -420,6 +420,7 @@ export function applyServerSettingsPatch(
     secretProviders: secretProvidersPatch,
     sourceControlHosts: sourceControlHostsPatch,
     usagePriceOverrides: usagePriceOverridesPatch,
+    usageSubscriptionPlans: usageSubscriptionPlansPatch,
     usageModelAliases: usageModelAliasesPatch,
     mcpServers: mcpServersPatch,
     removeProjectMcpServer,
@@ -669,6 +670,14 @@ export function applyServerSettingsPatch(
           usagePriceOverrides: mergeSettingsEntries(
             current.usagePriceOverrides,
             usagePriceOverridesPatch,
+          ),
+        }
+      : {}),
+    ...(usageSubscriptionPlansPatch !== undefined
+      ? {
+          usageSubscriptionPlans: mergeSettingsEntries(
+            current.usageSubscriptionPlans,
+            usageSubscriptionPlansPatch,
           ),
         }
       : {}),

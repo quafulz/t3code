@@ -562,6 +562,29 @@ describe("serverSettings helpers", () => {
     expect(Duration.toMillis(next.automaticGitFetchInterval)).toBe(7_000);
     expect(Duration.toMillis(next.providerHealthRefreshInterval)).toBe(240_000);
   });
+
+  it("merges and removes usageSubscriptionPlans entries per key", () => {
+    const added = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      usageSubscriptionPlans: {
+        codex: { monthlyPriceUsd: 20, label: "Plus" },
+        droid: { monthlyPriceUsd: 40, label: "Pro+" },
+      },
+    });
+    expect(added.usageSubscriptionPlans).toEqual({
+      codex: { monthlyPriceUsd: 20, label: "Plus" },
+      droid: { monthlyPriceUsd: 40, label: "Pro+" },
+    });
+
+    const updated = applyServerSettingsPatch(added, {
+      usageSubscriptionPlans: {
+        codex: { monthlyPriceUsd: 200, label: "Pro" },
+        droid: null,
+      },
+    });
+    expect(updated.usageSubscriptionPlans).toEqual({
+      codex: { monthlyPriceUsd: 200, label: "Pro" },
+    });
+  });
 });
 
 describe("worktreesDirectory", () => {

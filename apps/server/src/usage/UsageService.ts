@@ -298,11 +298,25 @@ const decodeCachedSources = Schema.decodeUnknownOption(
   }),
 );
 
+export interface UsagePricingContext {
+  readonly rateTable: RateTable;
+  readonly overrides: RateTable;
+  readonly modelAliases: ReadonlyMap<string, string>;
+  readonly pricing: UsagePricing;
+  readonly rateModelFor: (provider: UsageProviderKind, model: string) => string | undefined;
+}
+
 export class UsageService extends Context.Service<
   UsageService,
   {
     readonly readSummary: (input: UsageSummaryInput) => Effect.Effect<UsageSummary, UsageReadError>;
     readonly refreshRates: Effect.Effect<UsagePricing>;
+    readonly getPricingContext: Effect.Effect<UsagePricingContext, UsageReadError>;
+    readonly readProviderRecords: (input: {
+      readonly provider: UsageProviderKind;
+      readonly windowStartMs: number;
+      readonly windowEndMs?: number;
+    }) => Effect.Effect<ReadonlyArray<UsageRecord>, UsageReadError>;
   }
 >()("t3/usage/UsageService") {}
 
@@ -2388,7 +2402,152 @@ export const make = Effect.gen(function* () {
     return summary;
   });
 
-  return { readSummary, refreshRates, awaitPersisted } as const;
+  const getPricingContext = Effect.fn("UsageService.getPricingContext")(function* () {
+    yield* ensureRates(false);
+    const settings = yield* readSettings;
+    return {
+      rateTable: rates,
+      overrides: createOverrideRateTable(settings.usagePriceOverrides),
+      modelAliases: resolveModelAliases(settings.usageModelAliases),
+      pricing: pricing(),
+      rateModelFor: (provider: UsageProviderKind, model: string) =>
+        providerRateModels.get(provider)?.(model),
+    } satisfies UsagePricingContext;
+  });
+
+  const readProviderRecords = Effect.fn("UsageService.readProviderRecords")(function* (input: {
+    readonly provider: UsageProviderKind;
+    readonly windowStartMs: number;
+    readonly windowEndMs?: number;
+  }) {
+    yield* ensureScanCacheLoaded;
+    const settings = yield* readSettings;
+    const nowMs = yield* Clock.currentTimeMillis;
+    const retentionCutoffMs =
+      settings.usageHistoryRetentionDays === "unlimited"
+        ? 0
+        : Math.max(0, nowMs - settings.usageHistoryRetentionDays * 24 * 60 * 60 * 1000);
+    const scanStartMs = Math.max(0, input.windowStartMs - MTIME_SLACK_MS);
+    const collectedFiles: Array<ReadonlyArray<UsageRecord>> = [];
+
+    const transcriptEntry = transcriptReaders.find(
+      ({ reader }) => reader.provider === input.provider,
+    );
+    if (transcriptEntry !== undefined) {
+      const instances = yield* usageInstances(transcriptEntry.driver, settings, "allowed");
+      if (instances.length > 0) {
+        const rawDirectories = yield* Effect.forEach(instances, (instance) =>
+          transcriptEntry.reader.directories(instance, { awaitRefresh: true }),
+        ).pipe(Effect.provideContext(readerContext));
+        const seenDirs = new Set<string>();
+        const sources: TranscriptSource[] = [];
+        for (const directory of rawDirectories.flat()) {
+          if (directory.refreshing) continue;
+          const resolvedDir = yield* fileSystem
+            .realPath(directory.dir)
+            .pipe(Effect.orElseSucceed(() => directory.dir));
+          if (seenDirs.has(resolvedDir)) continue;
+          seenDirs.add(resolvedDir);
+          const volumeId = yield* Effect.promise(() => readDirectoryVolumeId(resolvedDir));
+          sources.push({
+            provider: input.provider,
+            format: transcriptEntry.reader.format,
+            dir: resolvedDir,
+            volumeId,
+            ...(directory.fileName === undefined ? {} : { fileName: directory.fileName }),
+          });
+        }
+        const scannedDirs = yield* Effect.forEach(
+          sources,
+          (source) => scanTranscriptDir(source, scanStartMs, false),
+          { concurrency: TRANSCRIPT_DIR_CONCURRENCY },
+        );
+        const pendingTierRecords: UsageRecord[] = [];
+        const rawFiles: Array<ReadonlyArray<UsageRecord>> = [];
+        for (const scanned of scannedDirs) {
+          for (const file of scanned.files ?? []) {
+            const fileRecords = file.records.map(correctedRecord);
+            rawFiles.push(fileRecords);
+            if (transcriptEntry.reader.resolveServiceTiers !== undefined) {
+              for (const record of fileRecords) {
+                if (
+                  record.unresolvedServiceTierTurnId !== undefined &&
+                  record.timestampMs >= input.windowStartMs &&
+                  (input.windowEndMs === undefined || record.timestampMs <= input.windowEndMs)
+                ) {
+                  pendingTierRecords.push(record);
+                }
+              }
+            }
+          }
+        }
+        if (
+          transcriptEntry.reader.resolveServiceTiers !== undefined &&
+          pendingTierRecords.length > 0
+        ) {
+          const resolved = yield* transcriptEntry.reader
+            .resolveServiceTiers(pendingTierRecords)
+            .pipe(Effect.provideContext(readerContext));
+          for (const [record, speed] of resolved) {
+            const { unresolvedServiceTierTurnId: _turnId, ...rest } = record;
+            resolvedRecords.set(record, { ...rest, speed });
+          }
+        }
+        for (const fileRecords of rawFiles) {
+          collectedFiles.push(fileRecords.map(correctedRecord));
+        }
+      }
+    }
+
+    const scanEntry = scanReaders.find(({ reader }) => reader.provider === input.provider);
+    if (scanEntry !== undefined) {
+      const instances = yield* usageInstances(scanEntry.driver, settings, "allowed");
+      if (instances.length > 0) {
+        const scannedSources = yield* scanEntry.reader
+          .scan({
+            instances,
+            settings,
+            windowStartMs: input.windowStartMs,
+            retentionCutoffMs,
+            awaitRefresh: true,
+            fromMemory: false,
+            stateDir: config.stateDir,
+          })
+          .pipe(Effect.provideContext(readerContext));
+        for (const source of scannedSources) {
+          for (const file of source.files ?? []) {
+            collectedFiles.push(file.records);
+          }
+        }
+      }
+    }
+
+    const seenDedupeKeys = new Set<string>();
+    const results: UsageRecord[] = [];
+    for (const fileRecords of collectedFiles) {
+      for (const record of dedupeWithinFile(fileRecords)) {
+        if (record.dedupeKey !== null) {
+          if (seenDedupeKeys.has(record.dedupeKey)) continue;
+          seenDedupeKeys.add(record.dedupeKey);
+        }
+        if (record.timestampMs < input.windowStartMs) continue;
+        if (input.windowEndMs !== undefined && record.timestampMs > input.windowEndMs) continue;
+        results.push(record);
+      }
+    }
+    if (cacheDirty) {
+      yield* schedulePersist;
+    }
+    return results;
+  });
+
+  return {
+    readSummary,
+    refreshRates,
+    getPricingContext: getPricingContext(),
+    readProviderRecords,
+    awaitPersisted,
+  } as const;
 });
 
 const encodeRevisionPayload = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));

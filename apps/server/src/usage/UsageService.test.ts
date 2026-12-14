@@ -144,7 +144,9 @@ const WINDOW: UsageSummaryInput = {
 
 const setup = Effect.gen(function* () {
   const home = yield* Effect.promise(() =>
-    NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "usage-service-test-")),
+    NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "usage-service-test-")).then((dir) =>
+      NodeFSP.realpath(dir),
+    ),
   );
   yield* Effect.addFinalizer(() =>
     Effect.promise(() => NodeFSP.rm(home, { recursive: true, force: true })),
@@ -163,6 +165,11 @@ const setup = Effect.gen(function* () {
         [ProviderInstanceId.make("codex")]: {
           driver: ProviderDriverKind.make("codex"),
           config: { homePath: NodePath.join(home, "codex") },
+        },
+        [ProviderInstanceId.make("droid")]: {
+          driver: ProviderDriverKind.make("droid"),
+          enabled: false,
+          config: { homePath: NodePath.join(home, "factory") },
         },
       },
     },

@@ -672,6 +672,12 @@ export const UsageModelPriceOverride = Schema.Struct({
 });
 export type UsageModelPriceOverride = typeof UsageModelPriceOverride.Type;
 
+export const UsageSubscriptionPlan = Schema.Struct({
+  monthlyPriceUsd: Schema.Number.check(Schema.isFinite(), Schema.isGreaterThan(0)),
+  label: Schema.optional(TrimmedNonEmptyString),
+});
+export type UsageSubscriptionPlan = typeof UsageSubscriptionPlan.Type;
+
 export const makeBinaryPathSetting = (fallback: string) =>
   TrimmedString.pipe(
     Schema.decodeTo(
@@ -1721,6 +1727,10 @@ export const ServerSettings = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
 
+  usageSubscriptionPlans: Schema.Record(TrimmedNonEmptyString, UsageSubscriptionPlan).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+
   usageModelAliases: Schema.Record(TrimmedNonEmptyString, TrimmedNonEmptyString).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
@@ -2003,7 +2013,7 @@ const DEFAULT_DISABLED_PROVIDER_DRIVERS: ReadonlySet<ProviderDriverKind> = new S
 );
 
 const DEFAULT_ENABLED_DEFAULT_INSTANCES: ReadonlySet<ProviderInstanceId> = new Set(
-  ["codex", "claudeAgent"].map((instanceId) => ProviderInstanceId.make(instanceId)),
+  ["codex", "claudeAgent", "droid"].map((instanceId) => ProviderInstanceId.make(instanceId)),
 );
 
 const isUnconfiguredDefaultInstanceEnabled = (instanceId: ProviderInstanceId): boolean =>
@@ -2383,6 +2393,10 @@ export const ServerSettingsPatch = Schema.Struct({
 
   usagePriceOverrides: Schema.optionalKey(
     Schema.Record(TrimmedNonEmptyString, Schema.NullOr(UsageModelPriceOverride)),
+  ),
+
+  usageSubscriptionPlans: Schema.optionalKey(
+    Schema.Record(TrimmedNonEmptyString, Schema.NullOr(UsageSubscriptionPlan)),
   ),
 
   usageModelAliases: Schema.optionalKey(

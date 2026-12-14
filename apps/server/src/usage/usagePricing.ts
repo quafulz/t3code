@@ -35,6 +35,77 @@ export interface ModelRate extends SpeedRates {
 
 export type RateTable = ReadonlyMap<string, ModelRate>;
 
+interface FallbackMillionRates {
+  readonly input: number;
+  readonly output: number;
+  readonly cacheWrite: number;
+  readonly cacheRead: number;
+}
+
+const BUILTIN_FALLBACK_ENTRIES: ReadonlyArray<readonly [string, FallbackMillionRates]> = [
+  ["claude-haiku-4-5-20251001", { input: 1.0, output: 5.0, cacheWrite: 1.25, cacheRead: 0.1 }],
+  ["claude-haiku-4-5", { input: 1.0, output: 5.0, cacheWrite: 1.25, cacheRead: 0.1 }],
+  ["gpt-6-luna", { input: 0.1, output: 0.5, cacheWrite: 0.125, cacheRead: 0.01 }],
+  ["gpt-6-luna-fast", { input: 0.2, output: 1.0, cacheWrite: 0.25, cacheRead: 0.02 }],
+  ["claude-haiku-5-5", { input: 0.25, output: 1.25, cacheWrite: 0.3125, cacheRead: 0.025 }],
+  ["claude-opus-5-5", { input: 5.0, output: 25.0, cacheWrite: 6.25, cacheRead: 0.5 }],
+  ["claude-opus-5-5-fast", { input: 10.0, output: 50.0, cacheWrite: 12.5, cacheRead: 1.0 }],
+  ["claude-opus-5", { input: 5.0, output: 25.0, cacheWrite: 6.25, cacheRead: 0.5 }],
+  ["claude-opus-4-8", { input: 5.0, output: 25.0, cacheWrite: 6.25, cacheRead: 0.5 }],
+  ["claude-opus-4-7", { input: 5.0, output: 25.0, cacheWrite: 6.25, cacheRead: 0.5 }],
+  ["claude-opus-4-6", { input: 5.0, output: 25.0, cacheWrite: 6.25, cacheRead: 0.5 }],
+  ["claude-opus-4-5-20251101", { input: 5.0, output: 25.0, cacheWrite: 6.25, cacheRead: 0.5 }],
+  ["claude-sonnet-5-5", { input: 3.0, output: 15.0, cacheWrite: 3.75, cacheRead: 0.3 }],
+  ["claude-sonnet-5", { input: 3.0, output: 15.0, cacheWrite: 3.75, cacheRead: 0.3 }],
+  ["claude-sonnet-4-6", { input: 3.0, output: 15.0, cacheWrite: 3.75, cacheRead: 0.3 }],
+  ["gpt-5.3-codex", { input: 1.75, output: 14.0, cacheWrite: 1.75, cacheRead: 0.175 }],
+  ["gpt-5.2", { input: 1.75, output: 14.0, cacheWrite: 1.75, cacheRead: 0.175 }],
+  ["gpt-5.4", { input: 2.5, output: 15.0, cacheWrite: 2.5, cacheRead: 0.25 }],
+  ["gpt-5.4-mini", { input: 0.75, output: 4.5, cacheWrite: 0.75, cacheRead: 0.075 }],
+  ["gpt-5.5", { input: 5.0, output: 25.0, cacheWrite: 5.0, cacheRead: 0.5 }],
+  ["gpt-6-sol", { input: 2.0, output: 10.0, cacheWrite: 2.0, cacheRead: 0.2 }],
+  ["gpt-6.1-sol", { input: 2.0, output: 10.0, cacheWrite: 2.0, cacheRead: 0.2 }],
+  ["gpt-6.2-sol", { input: 2.0, output: 10.0, cacheWrite: 2.0, cacheRead: 0.2 }],
+  ["gpt-6-astra", { input: 8.0, output: 40.0, cacheWrite: 8.0, cacheRead: 0.8 }],
+  ["gpt-6.2-astra", { input: 8.0, output: 40.0, cacheWrite: 8.0, cacheRead: 0.8 }],
+  ["gpt-6.3-astra", { input: 8.0, output: 40.0, cacheWrite: 8.0, cacheRead: 0.8 }],
+  ["gemini-4-hydrogen", { input: 1.5, output: 9.0, cacheWrite: 1.5, cacheRead: 0.15 }],
+  ["gemini-4-neon", { input: 3.0, output: 18.0, cacheWrite: 3.0, cacheRead: 0.3 }],
+  ["gemini-4-carbon", { input: 4.0, output: 24.0, cacheWrite: 4.0, cacheRead: 0.4 }],
+  ["gemini-4-argon", { input: 4.0, output: 24.0, cacheWrite: 4.0, cacheRead: 0.4 }],
+  ["gemini-3.1-pro-preview", { input: 2.0, output: 12.0, cacheWrite: 2.0, cacheRead: 0.2 }],
+  ["gemini-3.8-flash", { input: 0.5, output: 3.0, cacheWrite: 0.5, cacheRead: 0.05 }],
+  ["gemini-3.7-flash", { input: 0.5, output: 3.0, cacheWrite: 0.5, cacheRead: 0.05 }],
+  ["kimi-k3", { input: 2.5, output: 10.0, cacheWrite: 2.5, cacheRead: 0.5 }],
+  ["kimi-k3.1-pro", { input: 2.0, output: 8.0, cacheWrite: 2.0, cacheRead: 0.4 }],
+  ["glm-5.3", { input: 1.4, output: 5.6, cacheWrite: 1.4, cacheRead: 0.28 }],
+  ["glm-5.3-flash", { input: 0.15, output: 0.6, cacheWrite: 0.15, cacheRead: 0.03 }],
+  ["deepseek-v4.1-flash", { input: 0.3, output: 1.2, cacheWrite: 0.3, cacheRead: 0.06 }],
+];
+
+function buildFallbackRateTable(
+  entries: ReadonlyArray<readonly [string, FallbackMillionRates]>,
+): RateTable {
+  const table = new Map<string, ModelRate>();
+  for (const [model, prices] of entries) {
+    const cacheCreationCostPerToken = prices.cacheWrite / 1_000_000;
+    table.set(model, {
+      inputCostPerToken: prices.input / 1_000_000,
+      outputCostPerToken: prices.output / 1_000_000,
+      cacheReadCostPerToken: prices.cacheRead / 1_000_000,
+      cacheCreationCostPerToken,
+      cacheCreation1hCostPerToken: cacheCreationCostPerToken,
+      fast: null,
+      ultrafast: null,
+      contextTiers: [],
+    });
+  }
+  return table;
+}
+
+/** Reference API rates used only when neither user overrides nor the LiteLLM table list a model. */
+export const BUILTIN_FALLBACK_RATES: RateTable = buildFallbackRateTable(BUILTIN_FALLBACK_ENTRIES);
+
 export function createOverrideRateTable(
   overrides: Readonly<Record<string, UsageModelPriceOverride>>,
 ): RateTable {
@@ -380,6 +451,7 @@ export function priceUsageWithCacheSavings(
   table: RateTable,
   record: PricedRecord,
   overrides?: RateTable,
+  fallbackRates: RateTable = BUILTIN_FALLBACK_RATES,
 ): PricedUsageWithSavings {
   const { model, totals, reportedCostUsd } = record;
   const override = overrides?.get(model.trim());
@@ -398,7 +470,7 @@ export function priceUsageWithCacheSavings(
     speedPremiumUsd: 0,
     cacheSavingsUsd: savings,
   });
-  const rate = override ?? recordRate(table, record);
+  const rate = override ?? recordRate(table, record) ?? recordRate(fallbackRates, record);
   if (rate === null) {
     return reported === null ? unsplit(0, "unpriced", 0) : unsplit(reported, "providerReported", 0);
   }
@@ -435,11 +507,13 @@ export function priceUsage(
   table: RateTable,
   record: PricedRecord,
   overrides?: RateTable,
+  fallbackRates: RateTable = BUILTIN_FALLBACK_RATES,
 ): PricedUsage {
   const { cacheSavingsUsd: _savings, ...priced } = priceUsageWithCacheSavings(
     table,
     record,
     overrides,
+    fallbackRates,
   );
   return priced;
 }
@@ -448,8 +522,12 @@ export function cacheSavingsUsd(
   table: RateTable,
   record: PricedRecord,
   overrides?: RateTable,
+  fallbackRates: RateTable = BUILTIN_FALLBACK_RATES,
 ): number {
-  const rate = overrides?.get(record.model.trim()) ?? recordRate(table, record);
+  const rate =
+    overrides?.get(record.model.trim()) ??
+    recordRate(table, record) ??
+    recordRate(fallbackRates, record);
   if (rate === null) return 0;
   const rates = ratesAt(rate, record.speed, record.totals, record.modelCalls);
   return record.totals.cachedInputTokens * (rates.inputCostPerToken - rates.cacheReadCostPerToken);

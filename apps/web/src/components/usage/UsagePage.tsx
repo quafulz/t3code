@@ -87,6 +87,11 @@ import { WorkspacePageContainer } from "../WorkspacePageContainer";
 import { UsageAccessQuestion, type UsageAccessPrompt } from "./UsageAccessDialog";
 import { UsageLimitsSection } from "./UsageLimitsPooled";
 import { UsagePriceOverrides } from "./UsagePriceOverrides";
+import {
+  UsageValuationSection,
+  UsageValuationStrip,
+  refreshUsageValuations,
+} from "./UsageValuationSection";
 import { UsageProviderChart } from "./UsageProviderChart";
 import { SpeedPremium, UsageModelDialog } from "./UsageModelDialog";
 import { UsageShareBar } from "./UsageShareBar";
@@ -236,6 +241,9 @@ export function UsagePage() {
   const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, {
     reportFailure: false,
   });
+  const getUsageValuation = useAtomCommand(serverEnvironment.getUsageValuation, {
+    reportFailure: false,
+  });
 
   const accessPrompts: UsageAccessPrompt[] = selectedEnvironments.flatMap((environment) =>
     environment.accessRequests.map((request) => ({
@@ -328,7 +336,21 @@ export function UsagePage() {
     if (showingLimits) {
       refreshingRef.current = true;
       setIsRefreshing(true);
-      void refreshLimits().finally(() => {
+      const valuationEnvironmentIds = Array.from(presentations)
+        .filter(
+          ([environmentId, presentation]) =>
+            (selectedEnvironmentIds === null || selectedEnvironmentIds.has(environmentId)) &&
+            presentation.connection.phase === "connected" &&
+            presentation.serverConfig !== null,
+        )
+        .map(([environmentId]) => environmentId);
+      void Promise.allSettled([
+        refreshLimits(),
+        refreshUsageValuations({
+          environmentIds: valuationEnvironmentIds,
+          execute: getUsageValuation,
+        }),
+      ]).finally(() => {
         refreshingRef.current = false;
         setIsRefreshing(false);
       });
@@ -513,7 +535,20 @@ export function UsagePage() {
                   : gt`Select an environment to see usage.`}
               </p>
             ) : showingLimits ? (
-              <UsageLimitsSection now={limitsNow} accessPrompts={accessPrompts} />
+              <div className="flex flex-col gap-8">
+                <UsageValuationSection
+                  selectedEnvironmentIds={selectedEnvironmentIds}
+                  hiddenProviders={hiddenProviders}
+                  now={limitsNow}
+                  onOpenPriceOverride={(model) => setPriceDialog({ model })}
+                />
+                <div className="flex flex-col gap-3 border-t border-border/60 pt-6">
+                  <h2 className="text-sm font-medium text-foreground">
+                    <T>Account limit pools</T>
+                  </h2>
+                  <UsageLimitsSection now={limitsNow} accessPrompts={accessPrompts} />
+                </div>
+              </div>
             ) : accessPrompts.length > 0 ? (
               <UsageAccessQuestion prompts={accessPrompts} />
             ) : shown === null ? (
@@ -537,11 +572,13 @@ export function UsagePage() {
                 hours={hours}
                 showingKept={showingKept}
                 metric={metric === "tokens" ? "tokens" : "cost"}
+                selectedEnvironmentIds={selectedEnvironmentIds}
                 selectedEnvironments={selectedEnvironments}
                 hiddenProviders={hiddenProviders}
                 refreshingUsage={refreshingUsage}
                 showChatGptSharing={showChatGptSharing}
                 onSelectModel={selectUsageModel}
+                onOpenLimits={() => selectMetric("limits")}
               />
             )}
           </WorkspacePageContainer>
@@ -585,11 +622,13 @@ function UsageOverview({
   hours,
   showingKept,
   metric,
+  selectedEnvironmentIds,
   selectedEnvironments,
   hiddenProviders,
   refreshingUsage,
   showChatGptSharing,
   onSelectModel,
+  onOpenLimits,
 }: {
   readonly merged: MergedUsage;
   readonly shownWindow: UsageSummaryInput;
@@ -598,11 +637,13 @@ function UsageOverview({
   readonly hours: readonly string[];
   readonly showingKept: boolean;
   readonly metric: "tokens" | "cost";
+  readonly selectedEnvironmentIds: ReadonlySet<EnvironmentId> | null;
   readonly selectedEnvironments: readonly EnvironmentUsageStatus[];
   readonly hiddenProviders: ReadonlySet<UsageProviderKind>;
   readonly refreshingUsage: boolean;
   readonly showChatGptSharing: boolean;
   readonly onSelectModel: (key: string) => void;
+  readonly onOpenLimits: () => void;
 }) {
   const gt = useGT();
   const locale = useLocale();
@@ -655,6 +696,11 @@ function UsageOverview({
           {message}
         </p>
       ))}
+      <UsageValuationStrip
+        selectedEnvironmentIds={selectedEnvironmentIds}
+        hiddenProviders={hiddenProviders}
+        onOpenLimits={onOpenLimits}
+      />
       <section className="grid gap-6 lg:grid-cols-[minmax(0,18rem)_minmax(0,1fr)]">
         <div className="flex min-w-0 flex-col gap-5">
           <div className="flex flex-col gap-1">

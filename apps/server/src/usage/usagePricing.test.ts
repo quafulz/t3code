@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import type { UsageSpeed } from "@t3tools/provider-core/server/usage";
 import {
+  BUILTIN_FALLBACK_RATES,
   cacheSavingsUsd,
   createOverrideRateTable,
   lookupRate,
@@ -213,5 +214,56 @@ describe("usage pricing", () => {
         lookupRate(table, "gemini/gemini-4-argon"),
       );
     }
+  });
+
+  it("falls back to BUILTIN_FALLBACK_RATES without overriding LiteLLM or user overrides, and keeps custom:* unpriced", () => {
+    const emptyTable = parseRateTable({});
+
+    // Haiku 4.5: $1 in, $5 out, $1.25 cacheWrite, $0.10 cacheRead per 1M => $7.35 for 1M each
+    expect(priceUsage(emptyTable, record("claude-haiku-4-5-20251001"))).toMatchObject({
+      costUsd: expect.closeTo(7.35, 8),
+      costSource: "modelPriced",
+    });
+
+    // GPT-6 Luna: $0.10 in, $0.50 out, $0.125 cacheWrite, $0.01 cacheRead per 1M => $0.735
+    expect(priceUsage(emptyTable, record("gpt-6-luna"))).toMatchObject({
+      costUsd: expect.closeTo(0.735, 8),
+      costSource: "modelPriced",
+    });
+
+    // LiteLLM table always beats BUILTIN_FALLBACK_RATES.
+    const litellmTable = parseRateTable({
+      "gpt-6-luna": {
+        input_cost_per_token: 2e-6,
+        output_cost_per_token: 6e-6,
+        cache_read_input_token_cost: 2e-7,
+        cache_creation_input_token_cost: 2.5e-6,
+      },
+    });
+    expect(priceUsage(litellmTable, record("gpt-6-luna"))).toMatchObject({
+      costUsd: expect.closeTo(10.7, 8),
+      costSource: "modelPriced",
+    });
+
+    // User usagePriceOverrides always beat both LiteLLM and BUILTIN_FALLBACK_RATES.
+    const overrides = createOverrideRateTable({
+      "gpt-6-luna": {
+        inputCostPerMillionTokens: 10,
+        outputCostPerMillionTokens: 20,
+        cacheReadCostPerMillionTokens: 1,
+        cacheWriteCostPerMillionTokens: 5,
+      },
+    });
+    expect(priceUsage(litellmTable, record("gpt-6-luna"), overrides)).toMatchObject({
+      costUsd: expect.closeTo(36, 8),
+      costSource: "modelPriced",
+    });
+
+    // custom:* BYOK models stay unpriced unless overridden.
+    expect(priceUsage(emptyTable, record("custom:APUS DSv4.1 Flash-0"))).toMatchObject({
+      costUsd: 0,
+      costSource: "unpriced",
+    });
+    expect(BUILTIN_FALLBACK_RATES.has("claude-opus-5-5")).toBe(true);
   });
 });

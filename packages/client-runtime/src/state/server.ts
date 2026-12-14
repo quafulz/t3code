@@ -1763,6 +1763,20 @@ export function createServerEnvironmentAtoms<R, E>(
       ]);
     }).pipe(Atom.withLabel(`environment-data:server:usage-scan-settings:${environmentId}`)),
   );
+  const usageValuationSettingsAtom = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get) => {
+      const plans = get(settingsValueAtom(environmentId))?.usageSubscriptionPlans ?? {};
+      return JSON.stringify([
+        get(usageScanSettingsAtom(environmentId)),
+        Object.keys(plans)
+          .sort()
+          .map((key) => {
+            const plan = plans[key]!;
+            return [key, plan.monthlyPriceUsd, plan.label ?? null];
+          }),
+      ]);
+    }).pipe(Atom.withLabel(`environment-data:server:usage-valuation-settings:${environmentId}`)),
+  );
   // Settings snapshots rebuild the filter object; only a changed filter should touch the Usage tab.
   const usageModelFilterAtom = Atom.family((environmentId: EnvironmentId) =>
     Atom.make((get) => get(settingsValueAtom(environmentId))?.usageModelFilter).pipe(
@@ -2284,6 +2298,13 @@ export function createServerEnvironmentAtoms<R, E>(
         );
       }),
     }),
+    usageValuation: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:usage-valuation",
+      tag: WS_METHODS.serverGetUsageValuation,
+      staleTimeMs: 30_000,
+      idleTtlMs: USAGE_IDLE_TTL_MS,
+      refreshTrigger: ({ environmentId }) => usageValuationSettingsAtom(environmentId),
+    }),
     resourceTelemetry: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
       label: "environment-data:server:resource-telemetry",
       tag: WS_METHODS.subscribeResourceTelemetry,
@@ -2659,6 +2680,15 @@ export function createServerEnvironmentAtoms<R, E>(
       concurrency: {
         mode: "singleFlight",
         key: ({ environmentId }) => environmentId,
+      },
+    }),
+    getUsageValuation: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:get-usage-valuation",
+      tag: WS_METHODS.serverGetUsageValuation,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) =>
+          JSON.stringify([environmentId, input.refreshLimits === true]),
       },
     }),
     checkOtlpEndpoint: createEnvironmentRpcCommand(runtime, {
