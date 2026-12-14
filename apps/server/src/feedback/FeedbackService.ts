@@ -89,8 +89,8 @@ const make = Effect.fn("FeedbackService.make")(function* (
     input: FeedbackInput,
     caller: FeedbackCaller,
   ) {
+    yield* Store.allowedBy("off", input.userRequested, caller.source);
     const { agentFeedback } = yield* settings.getSettings.pipe(Effect.mapError(storageError));
-    // Early, so a refused report shows no card; storing applies the rule again under the lock.
     yield* Store.allowedBy(agentFeedback.mode, input.userRequested, caller.source);
     const subject = resolveFeedbackSubject(input.subject, mcpToolNames());
     if (input.userRequested && caller.threadId === undefined) {

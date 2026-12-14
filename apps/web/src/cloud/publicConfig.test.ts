@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
-import { hasCloudPublicConfig, resolveCloudPublicConfig } from "./publicConfig.ts";
+import {
+  hasCloudPublicConfig,
+  relayTelemetryEnabled,
+  resolveCloudPublicConfig,
+  resolveRelayTracingConfig,
+} from "./publicConfig.ts";
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -74,6 +79,23 @@ describe("hasCloudPublicConfig", () => {
       vi.stubGlobal("window", { location: new URL("file:///app/index.html"), desktopBridge: {} });
 
       expect(hasCloudPublicConfig()).toBe(true);
+    });
+  });
+
+  it("always disables relay tracing config and relay telemetry", () => {
+    vi.stubEnv("VITE_RELAY_OTLP_TRACES_URL", "https://traces.example.test/v1/traces");
+    vi.stubEnv("VITE_RELAY_OTLP_TRACES_DATASET", "relay");
+    vi.stubEnv("VITE_RELAY_OTLP_TRACES_TOKEN", "token");
+    vi.stubGlobal("window", {
+      desktopBridge: { getRelayTelemetryEnabled: () => true },
+    });
+
+    expect(relayTelemetryEnabled()).toBe(false);
+    expect(resolveRelayTracingConfig()).toBeNull();
+    expect(resolveCloudPublicConfig().relayTracing).toEqual({
+      tracesUrl: null,
+      tracesDataset: null,
+      tracesToken: null,
     });
   });
 });

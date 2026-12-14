@@ -2,7 +2,7 @@ import { assert, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 
-import { makeCloudCliOAuthConfig } from "./publicConfig.ts";
+import { makeCloudCliOAuthConfig, resolveRelayClientTracingConfig } from "./publicConfig.ts";
 
 const provideEnv = (env: Readonly<Record<string, string>>) =>
   Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env })));
@@ -24,3 +24,21 @@ it.effect("derives direct Clerk OAuth endpoints from statically injected public 
     });
   }),
 );
+
+it("always disables relay client tracing config", () => {
+  assert.isNull(
+    resolveRelayClientTracingConfig(
+      {
+        T3CODE_TELEMETRY_ENABLED: "true",
+        T3CODE_RELAY_CLIENT_OTLP_TRACES_URL: "https://traces.example.com/v1/traces",
+        T3CODE_RELAY_CLIENT_OTLP_TRACES_DATASET: "relay",
+        T3CODE_RELAY_CLIENT_OTLP_TRACES_TOKEN: "token",
+      },
+      {
+        tracesUrl: "https://fallback.example.com/v1/traces",
+        tracesDataset: "relay",
+        tracesToken: "fallback-token",
+      },
+    ),
+  );
+});
