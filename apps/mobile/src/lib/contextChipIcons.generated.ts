@@ -40,6 +40,11 @@ export const PROVIDER_CHIP_ICONS: Readonly<
     source: require("../../assets/context-chip-icons/provider-cursor.png"),
     tintsIcon: true,
   },
+  droid: {
+    source: require("../../assets/context-chip-icons/provider-droid.png"),
+    tintsIcon: false,
+    accent: "#EF6F2E",
+  },
   fx: {
     source: require("../../assets/context-chip-icons/provider-fx.png"),
     tintsIcon: true,

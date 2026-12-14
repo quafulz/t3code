@@ -17,6 +17,7 @@ import {
 } from "@t3tools/contracts";
 import { acpRegistryClient } from "@t3tools/provider-acp-registry/client";
 import { cursorClient } from "@t3tools/provider-cursor/client";
+import { droidClient } from "@t3tools/provider-droid/client";
 import { fxClient } from "@t3tools/provider-fx/client";
 import { kiroClient } from "@t3tools/provider-kiro/client";
 import { museClient } from "@t3tools/provider-muse/client";
@@ -42,6 +43,7 @@ const known = (
   ] as const;
 
 const PACKAGED_CLIENTS: ReadonlyArray<ProviderClientDefinition> = [
+  droidClient,
   cursorClient,
   fxClient,
   kiroClient,
@@ -197,6 +199,7 @@ const HOME_VARIABLES: ReadonlyMap<
     ProviderDriverKind.make("codex"),
     { variable: "CODEX_HOME", fields: ["homePath", "shadowHomePath"] },
   ],
+  [ProviderDriverKind.make("droid"), { variable: "FACTORY_HOME", fields: ["homePath"] }],
 ]);
 
 const configRecord = (instance: ProviderInstanceConfig | undefined): Record<string, unknown> =>

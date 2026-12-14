@@ -15,6 +15,7 @@ import chip_mouse_pointer_click from "../../../../mobile/assets/context-chip-ico
 import chip_provider_claudeAgent from "../../../../mobile/assets/context-chip-icons/provider-claudeAgent.png";
 import chip_provider_codex from "../../../../mobile/assets/context-chip-icons/provider-codex.png";
 import chip_provider_cursor from "../../../../mobile/assets/context-chip-icons/provider-cursor.png";
+import chip_provider_droid from "../../../../mobile/assets/context-chip-icons/provider-droid.png";
 import chip_provider_fx from "../../../../mobile/assets/context-chip-icons/provider-fx.png";
 import chip_provider_kiro from "../../../../mobile/assets/context-chip-icons/provider-kiro.png";
 import chip_provider_muse from "../../../../mobile/assets/context-chip-icons/provider-muse.png";
@@ -81,6 +82,10 @@ export const chipIcons: Record<string, { readonly image: ImageLoader; readonly a
   "provider-cursor": {
     image: chip_provider_cursor,
     asset: "nitro_image_22b9931f2afe0933e45a8630a52b654a6b55172d02bad213e50bc37153f4289f",
+  },
+  "provider-droid": {
+    image: chip_provider_droid,
+    asset: "nitro_image_82aa67321005f3ea30df031d967ea1d1c991aa463b1047850accc798122ea842",
   },
   "provider-fx": {
     image: chip_provider_fx,

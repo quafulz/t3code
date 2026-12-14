@@ -253,6 +253,12 @@ const configFiles = Effect.gen(function* () {
       path: path.join(dir("FX_HOME", ".fx"), "mcp.json"),
       parse: parseMcpServersJson,
     },
+    {
+      agent: "Factory Droid",
+      driver: ProviderDriverKind.make("droid"),
+      path: path.join(dir("FACTORY_HOME", ".factory"), "mcp.json"),
+      parse: parseMcpServersJson,
+    },
   ] satisfies ReadonlyArray<ConfigFile>;
 });
 

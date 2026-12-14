@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-12T06:30:43Z",
+  "updatedAt": "2026-12-13T00:00:00Z",
   "compatibility": [
     {
       "driver": "codex",
@@ -119,6 +119,15 @@
       "ranges": [
         { "range": ">=0.0.13", "status": "supported" },
         { "range": "<0.0.13", "status": "unsupported" }
+      ]
+    },
+    {
+      "driver": "droid",
+      "t3CodeRange": ">=0.1.0",
+      "recommendedRange": ">=1.33.0",
+      "ranges": [
+        { "range": ">=1.33.0", "status": "supported" },
+        { "range": "<1.33.0", "status": "unknown" }
       ]
     }
   ],
