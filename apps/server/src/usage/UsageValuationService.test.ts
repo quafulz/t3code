@@ -62,16 +62,20 @@ function makeProvider(input: {
 
 function makeFakeProviderRegistryLayer(options: {
   readonly providers: ReadonlyArray<ServerProvider>;
-  readonly onRefreshLimits?: () => void;
+  /** What `getProviders` reports once a limits refresh lands, as a real probe would. */
+  readonly providersAfterRefresh?: ReadonlyArray<ServerProvider>;
+  readonly onRefreshLimits?: (instanceId?: ProviderInstanceId) => void;
 }) {
+  let current = options.providers;
   return Layer.succeed(
     ProviderRegistry.ProviderRegistry,
     ProviderRegistry.ProviderRegistry.of({
-      getProviders: Effect.succeed(options.providers),
+      getProviders: Effect.sync(() => current),
       refresh: () => Effect.succeed(options.providers),
-      refreshUsageLimits: () =>
+      refreshUsageLimits: (instanceId) =>
         Effect.sync(() => {
-          options.onRefreshLimits?.();
+          options.onRefreshLimits?.(instanceId);
+          if (options.providersAfterRefresh !== undefined) current = options.providersAfterRefresh;
         }),
       refreshInstance: () => Effect.succeed(options.providers),
       reloadSecretsAndRefresh: () => Effect.succeed(options.providers),
@@ -434,7 +438,7 @@ describe("UsageValuationService", () => {
           expect(codex.windows[2]!.fullWindowValueUsd).toBeCloseTo((40 * 30) / 7, 6);
 
           const droid = report.agents[1]!;
-          expect(droid.subscriptionMonthlyUsd).toBe(40);
+          expect(droid.subscriptionMonthlyUsd).toBe(100);
           expect(droid.subscriptionPriceSource).toBe("inferred");
           expect(droid.planLabel).toBe("Pro+");
           // Non-BYOK Haiku 4.5 = $6.00; BYOK custom model is unpriced and excluded from windows.
@@ -446,6 +450,93 @@ describe("UsageValuationService", () => {
           expect(droid.windows[1]!.fullWindowValueUsd).toBeCloseTo(24.0, 6);
           expect(droid.windows[2]!.fullWindowValueUsd).toBeCloseTo(10.0, 6);
           expect(droid.secondaryPools[0]?.poolName).toBe("Droid Core");
+        }).pipe(Effect.provide(envLayer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "probes limits for an already-allowed agent whose snapshot is still the needsUsageAccess placeholder",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const fs = yield* FileSystem.FileSystem;
+        const tmpDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-valuation-gate-" });
+
+        const placeholderProvider = makeProvider({
+          instanceId: "droid",
+          driver: "droid",
+          displayName: "Factory Droid",
+          usageLimits: { checkedAt: iso(NOW_MS), windows: [], needsUsageAccess: true },
+        });
+        const probedProvider = makeProvider({
+          instanceId: "droid",
+          driver: "droid",
+          displayName: "Factory Droid",
+          usageLimits: {
+            checkedAt: iso(NOW_MS),
+            windows: [
+              {
+                id: DROID_LIMIT_WINDOW_IDS.standardSession,
+                kind: "session",
+                label: "Standard · 5h",
+                windowDurationMins: 300,
+                usedPercent: 50,
+                resetsAt: iso(NOW_MS + 2 * 3600_000),
+              },
+              {
+                id: DROID_LIMIT_WINDOW_IDS.standardMonthly,
+                kind: "monthly",
+                label: "Standard · Monthly",
+                windowDurationMins: 43_200,
+                usedPercent: 25,
+                resetsAt: iso(NOW_MS + 10 * 24 * 3600_000),
+              },
+            ],
+          },
+        });
+
+        const settings: ServerSettingsValue = {
+          ...DEFAULT_SERVER_SETTINGS,
+          providerInstances: {
+            [ProviderInstanceId.make("droid")]: {
+              driver: ProviderDriverKind.make("droid"),
+              enabled: true,
+              usageAccess: "allowed",
+            },
+          },
+        };
+
+        const refreshCalls: Array<ProviderInstanceId | undefined> = [];
+        const envLayer = UsageValuationService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              SqlitePersistence.layerMemory,
+              ServerConfig.layerTest(tmpDir, { prefix: "t3-val-gate-" }),
+              ServerSettings.layerTest(settings),
+              makeFakeProviderRegistryLayer({
+                providers: [placeholderProvider],
+                providersAfterRefresh: [probedProvider],
+                onRefreshLimits: (instanceId) => {
+                  refreshCalls.push(instanceId);
+                },
+              }),
+              makeFakeUsageServiceLayer([]),
+              Layer.succeed(HostProcess.HomeDirectory, tmpDir),
+              Layer.succeed(HostProcess.Environment, {}),
+            ),
+          ),
+          Layer.provide(NodeServices.layer),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* UsageValuationService.UsageValuationService;
+          // Deliberately no `refreshLimits`: the UI reads the valuation right after granting access.
+          const report = yield* service.getValuation();
+          expect(refreshCalls).toEqual([ProviderInstanceId.make("droid")]);
+
+          const droid = report.agents.find((agent) => agent.driver === "droid")!;
+          expect(droid.limitsUnavailableReason).toBeNull();
+          expect(droid.windows.map((window) => window.usedPercent)).toEqual([50, null, 25]);
         }).pipe(Effect.provide(envLayer));
       }).pipe(Effect.provide(NodeServices.layer)),
   );

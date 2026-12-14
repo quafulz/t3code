@@ -111,4 +111,22 @@ describe("resolveUsageLimitsAfterProbe", () => {
     expect(resolveUsageLimitsAfterProbe({ published, probed: unsupported })).toBe(unsupported);
     expect(resolveUsageLimitsAfterProbe({ published: undefined, probed: failed })).toBe(failed);
   });
+
+  it("lets a real probe result replace a needsUsageAccess placeholder", () => {
+    // The placeholder carries no windows, so it must not be treated as last good data.
+    const gate = { checkedAt, windows: [], needsUsageAccess: true as const };
+    const failed = { checkedAt, windows: [], unavailable: { reason: "probeFailed" as const } };
+    const laterGate = {
+      checkedAt: "2026-09-03T12:00:05.000Z",
+      windows: [],
+      needsUsageAccess: true as const,
+    };
+
+    expect(resolveUsageLimitsAfterProbe({ published: gate, probed: failed })).toBe(failed);
+    expect(resolveUsageLimitsAfterProbe({ published: gate, probed: undefined })).toBeUndefined();
+    // A newer placeholder timestamp must not steal the probe's fresh windows.
+    expect(resolveUsageLimitsAfterProbe({ published: laterGate, probed: published })).toBe(
+      published,
+    );
+  });
 });

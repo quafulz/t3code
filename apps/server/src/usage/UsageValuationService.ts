@@ -354,7 +354,7 @@ const make = Effect.gen(function* () {
       yield* providerRegistry.refreshUsageLimits(undefined, { fresh: true });
     }
 
-    const [nowMs, settings, pricingContext, providers] = yield* Effect.all([
+    const [nowMs, settings, pricingContext, initialProviders] = yield* Effect.all([
       Clock.currentTimeMillis,
       settingsService.getSettings.pipe(
         Effect.catchCause(toUsageReadError("Server settings could not be read.")),
@@ -362,6 +362,22 @@ const make = Effect.gen(function* () {
       usageService.getPricingContext,
       providerRegistry.getProviders,
     ]);
+
+    // Granting usage access forks a probe in the registry; a valuation read in that window would
+    // otherwise report the stale `needsUsageAccess` placeholder as if access were still missing.
+    const staleAccessInstances = initialProviders.filter((provider) => {
+      if (!provider.enabled || driverToUsageProvider(provider.driver) === null) return false;
+      if (provider.usageLimits?.needsUsageAccess !== true) return false;
+      return resolveInstanceConfig(settings, provider)?.usageAccess === "allowed";
+    });
+    const providers =
+      staleAccessInstances.length === 0
+        ? initialProviders
+        : yield* Effect.forEach(
+            staleAccessInstances,
+            (provider) => providerRegistry.refreshUsageLimits(provider.instanceId, { fresh: true }),
+            { concurrency: "unbounded", discard: true },
+          ).pipe(Effect.andThen(providerRegistry.getProviders));
 
     const windowStartMs = Math.max(0, nowMs - LOOKBACK_DAYS * MS_PER_DAY);
     const snapshotSinceIso = DateTime.formatIso(

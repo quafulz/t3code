@@ -1763,9 +1763,15 @@ export function createServerEnvironmentAtoms<R, E>(
       ]);
     }).pipe(Atom.withLabel(`environment-data:server:usage-scan-settings:${environmentId}`)),
   );
+  const providersValueAtom = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get) => get(configValueAtom(environmentId))?.providers ?? null).pipe(
+      Atom.withLabel(`environment-data:server:providers:${environmentId}`),
+    ),
+  );
   const usageValuationSettingsAtom = Atom.family((environmentId: EnvironmentId) =>
     Atom.make((get) => {
       const plans = get(settingsValueAtom(environmentId))?.usageSubscriptionPlans ?? {};
+      const providers = get(providersValueAtom(environmentId)) ?? [];
       return JSON.stringify([
         get(usageScanSettingsAtom(environmentId)),
         Object.keys(plans)
@@ -1774,6 +1780,18 @@ export function createServerEnvironmentAtoms<R, E>(
             const plan = plans[key]!;
             return [key, plan.monthlyPriceUsd, plan.label ?? null];
           }),
+        // Valuation reports live limits, so a probe landing after the access grant must refetch.
+        // Only the limit's shape is read here: `checkedAt`/`usedPercent` tick on every token.
+        providers
+          .map((provider) => [
+            provider.instanceId,
+            provider.usageLimits?.needsUsageAccess === true,
+            provider.usageLimits?.unavailable?.reason ?? null,
+            (provider.usageLimits?.windows.length ?? 0) > 0,
+            provider.auth.workspaceId ?? null,
+            provider.auth.label ?? null,
+          ])
+          .sort(([a], [b]) => String(a).localeCompare(String(b))),
       ]);
     }).pipe(Atom.withLabel(`environment-data:server:usage-valuation-settings:${environmentId}`)),
   );
@@ -1782,11 +1800,6 @@ export function createServerEnvironmentAtoms<R, E>(
     Atom.make((get) => get(settingsValueAtom(environmentId))?.usageModelFilter).pipe(
       Atom.withEquality((a, b) => JSON.stringify(a) === JSON.stringify(b)),
       Atom.withLabel(`environment-data:server:usage-model-filter:${environmentId}`),
-    ),
-  );
-  const providersValueAtom = Atom.family((environmentId: EnvironmentId) =>
-    Atom.make((get) => get(configValueAtom(environmentId))?.providers ?? null).pipe(
-      Atom.withLabel(`environment-data:server:providers:${environmentId}`),
     ),
   );
   // Changes only when what `tools.list` reads does: MCP/skill settings or providers' skill scans.
